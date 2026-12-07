@@ -233,69 +233,64 @@ impl ClusterGroup {
         }
     }
 
-    fn max_available(&self) -> u64 {
-        self.clusters
-            .values()
-            .map(|cluster| cluster.read().available())
-            .max()
-            .unwrap_or(0)
-    }
+    fn try_admit(&self, cluster: &Arc<RwLock<Cluster>>) -> Option<String> {
+        let (name, available) = {
+            let mut guard = cluster.upgradable_read();
+            let available = guard.available();
+            if available == 0 {
+                return None;
+            }
 
-    fn try_admit(cluster: &Arc<RwLock<Cluster>>) -> Option<String> {
-        // Check and reserve under one upgradable read lock. Only one
-        // upgradable reader exists at a time, while normal readers can still
-        // run concurrently.
-        let guard = cluster.upgradable_read();
-        if guard.available() == 0 {
-            return None;
+            guard.with_upgraded(|g| g.admissions += 1);
+            (guard.name.clone(), available)
+        };
+        if 1 < available {
+            self.available.push(Arc::clone(cluster));
         }
-
-        let mut guard = parking_lot::RwLockUpgradableReadGuard::upgrade(guard);
-        guard.admissions += 1;
-        Some(guard.name.clone())
+        Some(name)
     }
 
     fn try_acquire(&self) -> Result<(Arc<RwLock<Cluster>>, String), AcquireError> {
         loop {
-            let max_available = self.max_available();
-            if max_available == 0 {
-                return Err(AcquireError::Busy);
-            }
-
-            // The queue is a rotating list of every cluster in the group. Only
-            // try clusters that currently have the maximum available capacity;
-            // rotate everything else to the tail. If nobody wins, recompute the
-            // maximum because the snapshot is stale after concurrent changes.
-            let len = self.available.len();
-            for _ in 0..len {
-                let Some(cluster) = self.available.pop() else {
-                    break;
-                };
-
-                let available = cluster.read().available();
-                if available == max_available {
-                    if let Some(name) = Self::try_admit(&cluster) {
-                        self.available.push(Arc::clone(&cluster));
-                        return Ok((cluster, name));
-                    }
+            if let Some(cluster) = self.available.pop() {
+                if let Some(name) = self.try_admit(&cluster) {
+                    return Ok((cluster, name));
                 }
 
-                self.available.push(cluster);
+                // A capacity cut or a reload can leave an entry in the queue
+                // for a cluster that is now full. Drop it and try the next one.
+                continue;
             }
+
+            // The queue is empty. That normally means the group is full, but
+            // it is also briefly true while another thread has popped the only
+            // entry and is about to put it back. Scan the clusters so we don't
+            // report `Busy` while capacity is actually free.
+            for cluster in self.clusters.values() {
+                if let Some(name) = self.try_admit(cluster) {
+                    return Ok((Arc::clone(cluster), name));
+                }
+            }
+
+            return Err(AcquireError::Busy);
         }
     }
 
-    fn release(cluster: &Arc<RwLock<Cluster>>, awaiter: &ClusterGroupAwaiter) {
-        {
+    fn release(&self, cluster: &Arc<RwLock<Cluster>>, awaiter: &ClusterGroupAwaiter) {
+        let available = {
             let mut cluster = cluster.write();
             cluster.releases += 1;
+            cluster.available()
+        };
+        if 1 == available {
+            self.available.push(cluster.clone());
         }
         awaiter.notify_one();
     }
 }
 
 pub struct ClusterPool {
-    groups: ArcSwap<HashMap<String, ClusterGroup>>,
+    groups: ArcSwap<HashMap<String, Arc<ClusterGroup>>>,
 }
 
 impl ClusterPool {
@@ -305,7 +300,9 @@ impl ClusterPool {
                 config
                     .groups
                     .iter()
-                    .map(|(name, clusters)| (name.clone(), ClusterGroup::from_config(clusters)))
+                    .map(|(name, clusters)| {
+                        (name.clone(), Arc::new(ClusterGroup::from_config(clusters)))
+                    })
                     .collect(),
             ),
         })
@@ -313,7 +310,7 @@ impl ClusterPool {
 
     fn with_group<F, R>(&self, group: &str, f: F) -> Option<R>
     where
-        F: FnOnce(&ClusterGroup) -> R,
+        F: FnOnce(&Arc<ClusterGroup>) -> R,
     {
         let groups = self.groups.load_full();
         groups.get(group).map(f)
@@ -322,18 +319,24 @@ impl ClusterPool {
     /// Admit one query to the least-loaded cluster of `group`, or fail fast with `Busy`.
     pub fn try_acquire(self: &Arc<Self>, group: &str) -> Result<Permit, AcquireError> {
         let Some(result) = self.with_group(group, |cluster_group| {
-            cluster_group
-                .try_acquire()
-                .map(|(cluster, name)| (cluster, name, Arc::clone(&cluster_group.awaiter)))
+            cluster_group.try_acquire().map(|(cluster, name)| {
+                (
+                    cluster,
+                    name,
+                    Arc::clone(&cluster_group.awaiter),
+                    Arc::clone(cluster_group),
+                )
+            })
         }) else {
             return Err(AcquireError::UnknownGroup);
         };
 
-        let (cluster, name, awaiter) = result?;
+        let (cluster, name, awaiter, cluster_group) = result?;
         Ok(Permit {
             cluster,
             name,
             awaiter,
+            group: cluster_group,
         })
     }
 
@@ -424,13 +427,23 @@ impl ClusterPool {
     pub fn set_max_running(&self, group: &str, cluster: &str, max_running: u64) {
         self.with_group(group, |cluster_group| {
             if let Some(cluster) = cluster_group.clusters.get(cluster) {
-                let cluster = cluster.upgradable_read();
-                let old_max = cluster.max_running;
+                let guard = cluster.upgradable_read();
+                let old_max = guard.max_running;
                 if max_running == old_max {
                     return;
                 }
+                let old_available = guard.available();
 
-                parking_lot::RwLockUpgradableReadGuard::upgrade(cluster).max_running = max_running;
+                let mut guard = parking_lot::RwLockUpgradableReadGuard::upgrade(guard);
+                guard.max_running = max_running;
+                let new_available = guard.available();
+                drop(guard);
+
+                // A cluster with spare capacity is kept in the queue; one that
+                // was full is not. Re-add it when capacity is raised.
+                if old_available == 0 && new_available > 0 {
+                    cluster_group.available.push(Arc::clone(cluster));
+                }
 
                 if max_running > old_max {
                     cluster_group.awaiter.notify_one();
@@ -445,13 +458,15 @@ impl ClusterPool {
     /// from the config take no new queries; clusters added to it take traffic at once.
     pub fn reload(&self, config: PoolConfig) {
         self.groups.rcu(|current_groups| {
-            let next: HashMap<String, ClusterGroup> = config
+            let next: HashMap<String, Arc<ClusterGroup>> = config
                 .groups
                 .iter()
                 .map(|(name, clusters)| {
-                    let group =
-                        ClusterGroup::from_config_preserving(clusters, current_groups.get(name));
-                    (name.clone(), group)
+                    let group = ClusterGroup::from_config_preserving(
+                        clusters,
+                        current_groups.get(name).map(|g| &**g),
+                    );
+                    (name.clone(), Arc::new(group))
                 })
                 .collect();
             next
@@ -489,6 +504,7 @@ pub struct Permit {
     cluster: Arc<RwLock<Cluster>>,
     name: String,
     awaiter: Arc<ClusterGroupAwaiter>,
+    group: Arc<ClusterGroup>,
 }
 
 impl Permit {
@@ -504,6 +520,6 @@ impl Permit {
 
 impl Drop for Permit {
     fn drop(&mut self) {
-        ClusterGroup::release(&self.cluster, &self.awaiter);
+        self.group.release(&self.cluster, &self.awaiter);
     }
 }
