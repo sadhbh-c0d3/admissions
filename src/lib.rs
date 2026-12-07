@@ -59,6 +59,8 @@ pub enum AcquireError {
 pub enum ReleaseError {
     /// `release` on state that wasn't acquired from current group
     UnknownCluster,
+    /// `decrement` failed
+    DecrementError,
 }
 
 #[derive(Debug)]
@@ -86,32 +88,41 @@ impl ClusterState {
     }
 
     fn available(&self) -> u64 {
-        self.max_running() - self.running()
+        self.max_running().saturating_sub(self.running())
     }
 
     fn set_max_running(&self, max_running: u64) {
         // FIXME: Race condition!!!
-        self.max_running.store(max_running, Ordering::Relaxed);
+        self.max_running.store(max_running, Ordering::SeqCst);
     }
 
     fn set_running(&self, running: u64) {
         // FIXME: Race condition!!!
-        self.running.store(running, Ordering::Relaxed);
+        self.running.store(running, Ordering::SeqCst);
     }
 
     fn try_increment(&self) -> bool {
-        // This sequence of operations is not atomic, but we call
-        // try_increment() under write lock in ClusterGroup.
-        let current = self.running.load(Ordering::Relaxed);
-        if current >= self.max_running() {
-            return false;
-        }
-        self.running.store(current + 1, Ordering::Relaxed);
-        true
+        self.running
+            .fetch_update(Ordering::SeqCst, Ordering::Relaxed, |current| {
+                if current < self.max_running() {
+                    Some(current + 1)
+                } else {
+                    None
+                }
+            })
+            .is_ok()
     }
 
-    fn decrement(&self) {
-        self.running.fetch_sub(1, Ordering::Relaxed);
+    fn try_decrement(&self) -> bool {
+        self.running
+            .fetch_update(Ordering::SeqCst, Ordering::Relaxed, |current| {
+                if 0 < current {
+                    Some(current - 1)
+                } else {
+                    None
+                }
+            })
+            .is_ok()
     }
 }
 
@@ -218,7 +229,10 @@ impl ClusterGroup {
             Some(state) => {
                 // Decrement count of acquired permits, and if cluster was busy move it
                 // back to available.
-                state.decrement();
+                state
+                    .try_decrement()
+                    .then_some(())
+                    .ok_or_else(|| ReleaseError::DecrementError)?;
             }
             None => {
                 let state = self
@@ -229,7 +243,10 @@ impl ClusterGroup {
                     .ok_or_else(|| ReleaseError::UnknownCluster)?;
 
                 // decrement acquired permits
-                state.decrement();
+                state
+                    .try_decrement()
+                    .then_some(())
+                    .ok_or_else(|| ReleaseError::DecrementError)?;
             }
         }
 
