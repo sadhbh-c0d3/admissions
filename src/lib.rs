@@ -160,16 +160,11 @@ impl ClusterWaitGroup {
 }
 
 struct ClusterGroupSet {
-    // Considerations
-    // We're moving from one to other, could use HashSet instead.
-    // We're searching for highest available, could use Heap.
-    // Vec is cheaper, and we use efficiency trick putting last element in place of removed one.
-    available: Vec<Arc<ClusterState>>,
-    busy: Vec<Arc<ClusterState>>,
+    clusters: Vec<Arc<ClusterState>>,
 }
 
 struct ClusterGroup {
-    set: RwLock<ClusterGroupSet>,
+    set: ClusterGroupSet,
     wait_group: Arc<ClusterWaitGroup>,
     admissions: HashMap<String, AtomicU64>,
 }
@@ -177,13 +172,12 @@ struct ClusterGroup {
 impl ClusterGroup {
     fn new(clusters: &Vec<ClusterConfig>) -> Self {
         ClusterGroup {
-            set: RwLock::new(ClusterGroupSet {
-                available: clusters
+            set: ClusterGroupSet {
+                clusters: clusters
                     .iter()
                     .map(|c| Arc::new(ClusterState::new(c)))
                     .collect(),
-                busy: Vec::new(),
-            }),
+            },
             wait_group: Arc::new(ClusterWaitGroup::new()),
             admissions: HashMap::from_iter(
                 clusters.iter().map(|c| (c.name.clone(), AtomicU64::new(0))),
@@ -194,12 +188,11 @@ impl ClusterGroup {
     fn try_acquire(&self) -> Result<Arc<ClusterState>, AcquireError> {
         // Least-loaded selection: the candidate with the most free slots wins.
         // Could consider using Heap, though small Vec might be faster.
-        let mut guard = self.set.write().expect("Failed to acquire lock");
-        let (index, state) = guard
-            .available
+        let state = self
+            .set
+            .clusters
             .iter()
-            .enumerate()
-            .max_by_key(|(_, c)| c.available())
+            .max_by_key(|c| c.available())
             .ok_or_else(|| AcquireError::Busy)?;
 
         // First increment count of acquired permits.
@@ -211,19 +204,6 @@ impl ClusterGroup {
         // Clone and shadow old variable
         let state = state.clone();
 
-        // Move into busy set
-        if state.available() == 0 {
-            // Remove efficiently by replacing with last element
-            if let Some(last) = guard.available.pop() {
-                if index != guard.available.len() {
-                    guard.available[index] = last;
-                }
-            } else {
-                guard.available.clear();
-            }
-            guard.busy.push(state.clone());
-        }
-
         self.admissions
             .get(&state.name)
             .map(|c| c.fetch_add(1, Ordering::Relaxed));
@@ -232,32 +212,18 @@ impl ClusterGroup {
     }
 
     fn release(&self, name: &str) -> Result<(), ReleaseError> {
-        let mut guard = self.set.write().expect("Failed to acquire lock");
-        let was_busy = guard
-            .busy
-            .iter()
-            .enumerate()
-            .find(|(_, s)| s.name == name)
-            .map(|(i, s)| (i, s.clone()));
+        let was_busy = self.set.clusters.iter().find(|s| s.name == name).cloned();
 
         match was_busy {
-            Some((index, state)) => {
+            Some(state) => {
                 // Decrement count of acquired permits, and if cluster was busy move it
                 // back to available.
                 state.decrement();
-
-                if let Some(last) = guard.busy.pop() {
-                    if index != guard.busy.len() {
-                        guard.busy[index] = last;
-                    }
-                } else {
-                    guard.busy.clear();
-                }
-                guard.available.push(state.clone());
             }
             None => {
-                let state = guard
-                    .available
+                let state = self
+                    .set
+                    .clusters
                     .iter()
                     .find(|s| s.name == name)
                     .ok_or_else(|| ReleaseError::UnknownCluster)?;
@@ -275,13 +241,7 @@ impl ClusterGroup {
     }
 
     fn find(&self, name: &str) -> Option<Arc<ClusterState>> {
-        let guard = self.set.write().expect("Failed to acquire lock");
-        guard
-            .busy
-            .iter()
-            .chain(guard.available.iter())
-            .find(|s| s.name == name)
-            .cloned()
+        self.set.clusters.iter().find(|s| s.name == name).cloned()
     }
 }
 

@@ -13,11 +13,11 @@
 
 Machine (CPU and core count): MacBook Air M2 (4 Efficiency + 4 Performance CPU cores)
 
-| Bench | Before | After.1 | After.2 | After.3 | After.4 |
-|-------|--------|---------|---------|---------|---------|
-| acquire_release/1  | 556.73ns 1.7962Melem/s | 201.92 ns 4.9524 Melem/s | 134.60 ns 7.4295 Melem/s | 147.57 ns 6.7762 Melem/s | 127.33 ns 7.8535 Melem/s |
-| acquire_release/4  | 896.35ns 4.4625Melem/s | 1.2663 µs 3.1587 Melem/s | 852.99 ns 4.6894 Melem/s | 1.1996 µs 3.3343 Melem/s | 1.1556 µs 3.4615 Melem/s |
-| acquire_release/16 | 5.6833 µs 2.8153 Melem/s | 15.253 µs 1.0490 Melem/s | 16.175 µs 989.17 Kelem/s | 17.115 µs 934.83 Kelem/s | 15.601 µs 1.0256 Melem/s
+| Bench | Before | After.1 | After.2 | After.3 | After.4 | After.5 |
+|-------|--------|---------|---------|---------|---------|---------|
+| acquire_release/1  | 556.73ns 1.7962Melem/s | 201.92 ns 4.9524 Melem/s | 134.60 ns 7.4295 Melem/s | 147.57 ns 6.7762 Melem/s | 127.33 ns 7.8535 Melem/s | 122.71 ns 8.1490 Melem/s |
+| acquire_release/4  | 896.35ns 4.4625Melem/s | 1.2663 µs 3.1587 Melem/s | 852.99 ns 4.6894 Melem/s | 1.1996 µs 3.3343 Melem/s | 1.1556 µs 3.4615 Melem/s | 191.92 ns 20.842 Melem/s |
+| acquire_release/16 | 5.6833 µs 2.8153 Melem/s | 15.253 µs 1.0490 Melem/s | 16.175 µs 989.17 Kelem/s | 17.115 µs 934.83 Kelem/s | 15.601 µs 1.0256 Melem/s | 715.05 ns 22.376 Melem/s |
 
 Changes, and why each one helps (or didn't):
 
@@ -36,6 +36,8 @@ Changes, and why each one helps (or didn't):
     - Surprisingly performance dropped as compard to After.2
 * After.4
     - Moved RwLock inside ClusterGroup to hold ClusterGroupSet
+* After.5
+    - Got rid of RwLock and brought `available` and `busy` back to single Vec of `clusters`.
 
 All tests are green.
 
@@ -76,7 +78,25 @@ Also perhaps locking is unnecessary if we are not moving from `available` into
 `busy`. Could think of first attempting to `try_increment()` and that could
 return count, then based on count could be moved to `busy`.
 
-Thinking of `admissions` they could be made atomic, and hashmap could be initialized in ClusterGroup::new().
+Thinking of `admissions` they could be made atomic, and hashmap could be
+initialized in ClusterGroup::new().
+
+The After.5 shows that moving items from `available` to `busy` was causing
+unnecessary contention on the RwLock that guarded the transaction. Removed
+the RwLock and brought them back into single `clusters` Vec, which is all
+scanned to find max available on each `try_acquire`. Perhaps idea to use
+two vectors one for `available` and one for `busy` to avoid scanning for
+clusters that are busy, didn't realy improve performance. The cost of
+acquiring RwLock, which caused thread serialisation, is much higher than
+simple CPU-bound O(n) scan for least loaded cluster. This shows that
+under high concurrency conditions, algorithms that may appear as having
+higher algorithmic complexity cost still win with anything of theorerical
+better complexity that would require state updates. Algorithms of better
+complexity usually operate on mutable data, which would require locking
+in concurrent scenarios, which results in worse performance than simple
+O(n) linear scan. 
+
+THE AFTER.5 SOLUTION IS COMPLETELY LOCK-FREE.
 
 
 Selection policy, and why:
