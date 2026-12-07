@@ -194,8 +194,8 @@ impl ClusterGroup {
     fn try_acquire(&self) -> Result<Arc<ClusterState>, AcquireError> {
         // Least-loaded selection: the candidate with the most free slots wins.
         // Could consider using Heap, though small Vec might be faster.
-        let (index, state) = self
-            .set
+        let mut guard = self.set.write().expect("Failed to acquire lock");
+        let (index, state) = guard
             .available
             .iter()
             .enumerate()
@@ -214,14 +214,14 @@ impl ClusterGroup {
         // Move into busy set
         if state.available() == 0 {
             // Remove efficiently by replacing with last element
-            if let Some(last) = self.available.pop() {
-                if index != self.available.len() {
-                    self.available[index] = last;
+            if let Some(last) = guard.available.pop() {
+                if index != guard.available.len() {
+                    guard.available[index] = last;
                 }
             } else {
-                self.available.clear();
+                guard.available.clear();
             }
-            self.busy.push(state.clone());
+            guard.busy.push(state.clone());
         }
 
         self.admissions
@@ -232,7 +232,8 @@ impl ClusterGroup {
     }
 
     fn release(&self, name: &str) -> Result<(), ReleaseError> {
-        let was_busy = self
+        let mut guard = self.set.write().expect("Failed to acquire lock");
+        let was_busy = guard
             .busy
             .iter()
             .enumerate()
@@ -245,17 +246,17 @@ impl ClusterGroup {
                 // back to available.
                 state.decrement();
 
-                if let Some(last) = self.busy.pop() {
-                    if index != self.busy.len() {
-                        self.busy[index] = last;
+                if let Some(last) = guard.busy.pop() {
+                    if index != guard.busy.len() {
+                        guard.busy[index] = last;
                     }
                 } else {
-                    self.busy.clear();
+                    guard.busy.clear();
                 }
-                self.available.push(state.clone());
+                guard.available.push(state.clone());
             }
             None => {
-                let state = self
+                let state = guard
                     .available
                     .iter()
                     .find(|s| s.name == name)
@@ -273,11 +274,14 @@ impl ClusterGroup {
         Ok(())
     }
 
-    fn find(&self, name: &str) -> Option<&Arc<ClusterState>> {
-        self.busy
+    fn find(&self, name: &str) -> Option<Arc<ClusterState>> {
+        let guard = self.set.write().expect("Failed to acquire lock");
+        guard
+            .busy
             .iter()
-            .chain(self.available.iter())
+            .chain(guard.available.iter())
             .find(|s| s.name == name)
+            .cloned()
     }
 }
 
