@@ -178,7 +178,11 @@ impl ClusterGroup {
                 .collect(),
             busy: Vec::new(),
             wait_group: Arc::new(ClusterWaitGroup::new()),
+<<<<<<< Updated upstream
             admissions: HashMap::new(),
+=======
+            admissions: HashMap::from_iter(clusters.iter().map(|c| (c.name.clone(), 0))),
+>>>>>>> Stashed changes
         }
     }
 
@@ -270,7 +274,11 @@ impl ClusterGroup {
 }
 
 pub struct ClusterPool {
+<<<<<<< Updated upstream
     groups: RwLock<HashMap<String, ClusterGroup>>,
+=======
+    groups: ArcSwap<HashMap<String, RwLock<ClusterGroup>>>,
+>>>>>>> Stashed changes
 }
 
 impl ClusterPool {
@@ -284,24 +292,42 @@ impl ClusterPool {
     where
         F: FnOnce(&ClusterGroup) -> R,
     {
+<<<<<<< Updated upstream
         let guard = self
             .groups
             .read()
             .expect("Failed to acquire read lock on the groups");
         let clusters = guard.get(group);
         clusters.map(f)
+=======
+        let groups = self.groups.load_full();
+        let cluster_group = groups.get(group)?;
+        let guard = cluster_group
+            .read()
+            .expect("Failed to acquire read lock on the groups");
+        Some(f(&guard))
+>>>>>>> Stashed changes
     }
 
     fn with_group_mut<F, R>(&self, group: &str, f: F) -> Option<R>
     where
         F: FnOnce(&mut ClusterGroup) -> R,
     {
+<<<<<<< Updated upstream
         let mut guard = self
             .groups
             .write()
             .expect("Failed to acquire read lock on the groups");
         let clusters = guard.get_mut(group);
         clusters.map(f)
+=======
+        let groups = self.groups.load_full();
+        let cluster_group = groups.get(group)?;
+        let mut guard = cluster_group
+            .write()
+            .expect("Failed to acquire write lock on the groups");
+        Some(f(&mut guard))
+>>>>>>> Stashed changes
     }
 
     /// Admit one query to the least-loaded cluster of `group`, or fail fast with `Busy`.
@@ -437,13 +463,13 @@ impl ClusterPool {
     }
 }
 
-fn build_groups(config: &PoolConfig) -> HashMap<String, ClusterGroup> {
+fn build_groups(config: &PoolConfig) -> HashMap<String, RwLock<ClusterGroup>> {
     config
         .groups
         .iter()
         .map(|(group, clusters)| {
             let cluster_group = ClusterGroup::new(clusters);
-            (group.clone(), cluster_group)
+            (group.clone(), RwLock::new(cluster_group))
         })
         .collect()
 }
