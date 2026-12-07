@@ -103,9 +103,10 @@ impl ClusterState {
     }
 
     fn try_increment(&self) -> bool {
+        let max_running = self.max_running();
         self.running
             .fetch_update(Ordering::SeqCst, Ordering::Relaxed, |current| {
-                if current < self.max_running() {
+                if current < max_running {
                     Some(current + 1)
                 } else {
                     None
@@ -115,15 +116,14 @@ impl ClusterState {
     }
 
     fn try_decrement(&self) -> bool {
-        self.running
-            .fetch_update(Ordering::SeqCst, Ordering::Relaxed, |current| {
-                if 0 < current {
-                    Some(current - 1)
-                } else {
-                    None
-                }
-            })
-            .is_ok()
+        // try optimistic decrement
+        let count = self.running.fetch_sub(1, Ordering::SeqCst);
+        if count < 1 {
+            // apply correction
+            self.running.fetch_add(1, Ordering::Relaxed);
+            return false;
+        }
+        return true;
     }
 }
 
@@ -250,7 +250,11 @@ impl ClusterGroup {
     }
 
     fn find(&self, name: &str) -> Option<Arc<ClusterState>> {
-        self.clusters.clusters.iter().find(|s| s.name == name).cloned()
+        self.clusters
+            .clusters
+            .iter()
+            .find(|s| s.name == name)
+            .cloned()
     }
 }
 
@@ -387,7 +391,27 @@ impl ClusterPool {
     /// A cluster keeps its identity across reloads by (group, name). Clusters removed
     /// from the config take no new queries; clusters added to it take traffic at once.
     pub fn reload(&self, config: PoolConfig) {
-        self.groups.rcu(|_| build_groups(&config));
+        self.groups.rcu(|current_groups| {
+            let mut new_groups = build_groups(&config);
+            for (current_group_name, current_cluster_group) in current_groups.iter() {
+                if let Some(new_group) = new_groups.get_mut(current_group_name) {
+                    new_group.clusters.clusters.retain_mut(|new_cluster| {
+                        if let Some(current_cluster) =
+                            current_cluster_group.clusters.find(&new_cluster.name)
+                        {
+                            // retain identity, i.e. keep existing clusters
+                            // NOTE: if configuration is reloaded second time and
+                            // includes now excluded clusters we won't be able
+                            // to bring them back, as clusters that are not present
+                            // in current configuration will be forgotten.
+                            *new_cluster = current_cluster.clone();
+                        }
+                        true
+                    });
+                }
+            }
+            new_groups
+        });
     }
 
     /// Bonus: correct a cluster's running counter against the engine's own count.
@@ -405,7 +429,8 @@ impl ClusterPool {
 
         self.with_group(group, |cluster_group| {
             cluster_group.find(cluster).map(|c| c.set_running(target))
-        }); // ...we ignore the errors?
+        })
+        .expect("Failed to reconcile");
     }
 }
 
