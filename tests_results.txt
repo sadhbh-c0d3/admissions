@@ -1,33 +1,45 @@
-sadhbh@Mac exercise % cargo test
-   Compiling admission v0.1.0 (/Users/sadhbh/src/lakeops/exercise)
-    Finished `test` profile [unoptimized + debuginfo] target(s) in 1.06s
-     Running unittests src/lib.rs (target/debug/deps/admission-cec1bd52bd4489b5)
+sadhbh@Mac exercise % cargo test 
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 0.16s
+     Running unittests src/lib.rs (target/debug/deps/admission-0de9cf20996cc18e)
 
 running 0 tests
 
 test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
 
-     Running tests/smoke.rs (target/debug/deps/smoke-3db78aaa3e39c224)
+     Running tests/incidents.rs (target/debug/deps/incidents-56623cdc5cd619c0)
+
+running 4 tests
+test inc4_dropping_a_permit_returns_its_slot ... ok
+test inc2_capacity_cut_does_not_panic_or_block_idle_clusters ... ok
+test inc1_concurrent_burst_never_exceeds_capacity_or_wedges ... ok
+test inc3_concurrent_callers_never_get_busy_while_slots_are_free ... ok
+
+test result: ok. 4 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.06s
+
+     Running tests/smoke.rs (target/debug/deps/smoke-717546acab65a549)
 
 running 3 tests
 test permit_can_cross_threads ... ok
-test admits_up_to_capacity_then_busy ... ok
 test unknown_group ... ok
+test admits_up_to_capacity_then_busy ... ok
 
 test result: ok. 3 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
 
-     Running tests/waiting.rs (target/debug/deps/waiting-154d744804fd54d7)
+     Running tests/waiting.rs (target/debug/deps/waiting-98dc796b0d5a7b8d)
 
 running 6 tests
-test free_slot_is_returned_immediately ... ok
 test unknown_group_fails_without_waiting ... ok
-test waiter_gets_the_slot_when_it_is_released ... ok
+test free_slot_is_returned_immediately ... ok
 test cancelled_waiter_leaves_the_queue ... ok
+test waiter_gets_the_slot_when_it_is_released ... ok
 test waiter_times_out ... ok
-test no_lost_wakeups_undert: ok. 6 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.23s
+test no_lost_wakeups_under_load ... ok
+
+test result: ok. 6 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.24s
 
    Doc-tests admission
 
 running 0 tests
 
 test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
