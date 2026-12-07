@@ -98,6 +98,9 @@ O(n) linear scan.
 
 THE AFTER.5 SOLUTION IS COMPLETELY LOCK-FREE.
 
+However After.5 solution has test failure in `no_lost_wakeups_under_load`.
+Further work would be required to trace that down.
+
 
 Selection policy, and why:
 
