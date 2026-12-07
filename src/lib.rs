@@ -121,30 +121,23 @@ struct ClusterWaitGroup {
 
 struct ClusterWaitGroupGuard<'a> {
     wait_group: &'a ClusterWaitGroup,
-    wait_ended: bool,
 }
 
 impl<'a> ClusterWaitGroupGuard<'a> {
     fn begin_waiting(wait_group: &'a ClusterWaitGroup) -> ClusterWaitGroupGuard<'a> {
         wait_group.waiting.fetch_add(1, Ordering::Relaxed);
-        ClusterWaitGroupGuard {
-            wait_group,
-            wait_ended: false,
-        }
+        ClusterWaitGroupGuard { wait_group }
     }
 
-    fn end_waiting(&mut self) {
-        if !self.wait_ended {
-            // TODO: what if we accidentally go below 0?
-            self.wait_group.waiting.fetch_sub(1, Ordering::Relaxed);
-            self.wait_ended = true;
-        }
+    fn end_waiting(self) {
+        // drop will take care
     }
 }
 
 impl<'a> Drop for ClusterWaitGroupGuard<'a> {
     fn drop(&mut self) {
-        self.end_waiting();
+        // TODO: what if we accidentally go below 0?
+        self.wait_group.waiting.fetch_sub(1, Ordering::Relaxed);
     }
 }
 
@@ -243,7 +236,6 @@ impl ClusterGroup {
                     self.busy.clear();
                 }
                 self.available.push(state.clone());
-                self.wait_group.notify.notify_one();
             }
             None => {
                 let state = self
@@ -256,6 +248,10 @@ impl ClusterGroup {
             }
         }
 
+        // Need to notify whenever there is one released, because many could
+        // have queued waiting, and we could be releasing many in a batch, so
+        // we wouldn't necessarily be releasing from used to available.
+        self.wait_group.notify.notify_one();
         Ok(())
     }
 
@@ -341,7 +337,9 @@ impl ClusterPool {
         match aquire_res {
             Err(AcquireError::Busy) => {}
             Err(err) => return Err(err),
-            Ok(res) => return Ok(res),
+            Ok(res) => {
+                return Ok(res);
+            }
         }
 
         // Pessimistic, we need to wait until cluster is available, find group's notify.
@@ -349,7 +347,7 @@ impl ClusterPool {
             .with_group(group, |cluster_group| cluster_group.wait_group.clone())
             .ok_or_else(|| AcquireError::UnknownGroup)?;
 
-        let mut wait_guard = wait_group.begin_waiting();
+        let wait_guard = wait_group.begin_waiting();
 
         // Loop until timeout or permit acquired successfully
         let timeout_at: tokio::time::Instant = tokio::time::Instant::now() + wait;
@@ -464,6 +462,12 @@ impl Permit {
 
     /// Give the slot back once the query has finished.
     pub fn release(self) {
+        // drop will take care
+    }
+}
+
+impl Drop for Permit {
+    fn drop(&mut self) {
         self.pool.release(&self.group, &self.cluster);
     }
 }
