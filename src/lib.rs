@@ -119,6 +119,35 @@ struct ClusterWaitGroup {
     waiting: AtomicU64,
 }
 
+struct ClusterWaitGroupGuard<'a> {
+    wait_group: &'a ClusterWaitGroup,
+    wait_ended: bool,
+}
+
+impl<'a> ClusterWaitGroupGuard<'a> {
+    fn begin_waiting(wait_group: &'a ClusterWaitGroup) -> ClusterWaitGroupGuard<'a> {
+        wait_group.waiting.fetch_add(1, Ordering::Relaxed);
+        ClusterWaitGroupGuard {
+            wait_group,
+            wait_ended: false,
+        }
+    }
+
+    fn end_waiting(&mut self) {
+        if !self.wait_ended {
+            // TODO: what if we accidentally go below 0?
+            self.wait_group.waiting.fetch_sub(1, Ordering::Relaxed);
+            self.wait_ended = true;
+        }
+    }
+}
+
+impl<'a> Drop for ClusterWaitGroupGuard<'a> {
+    fn drop(&mut self) {
+        self.end_waiting();
+    }
+}
+
 impl ClusterWaitGroup {
     fn new() -> Self {
         ClusterWaitGroup {
@@ -127,13 +156,8 @@ impl ClusterWaitGroup {
         }
     }
 
-    fn begin_wait(&self) {
-        self.waiting.fetch_add(1, Ordering::Relaxed);
-    }
-
-    fn end_wait(&self) {
-        // TODO: what if we accidentally go below 0?
-        self.waiting.fetch_sub(1, Ordering::Relaxed);
+    fn begin_waiting<'a>(&'a self) -> ClusterWaitGroupGuard<'a> {
+        ClusterWaitGroupGuard::begin_waiting(self)
     }
 
     fn waiting_count(&self) -> u64 {
@@ -325,15 +349,13 @@ impl ClusterPool {
             .with_group(group, |cluster_group| cluster_group.wait_group.clone())
             .ok_or_else(|| AcquireError::UnknownGroup)?;
 
-        // TODO: Would be good to have begin_wait() return some ClusterGroupWaitGuard implementing Drop
-        wait_group.begin_wait();
+        let mut wait_guard = wait_group.begin_waiting();
 
         // Loop until timeout or permit acquired successfully
         let timeout_at: tokio::time::Instant = tokio::time::Instant::now() + wait;
         loop {
             tokio::select! {
                 _ = sleep_until(timeout_at) => {
-                    wait_group.end_wait();
                     return Err(AcquireError::Timeout);
                 }
                 _ = wait_group.notify.notified() => {
@@ -342,11 +364,10 @@ impl ClusterPool {
                     match aquire_res {
                         Err(AcquireError::Busy) => {}
                         Err(err) => {
-                            wait_group.end_wait();
                             return Err(err)
                         },
                         Ok(res) => {
-                            wait_group.end_wait();
+                            wait_guard.end_waiting();
                             return Ok(res)
                         },
                     }
