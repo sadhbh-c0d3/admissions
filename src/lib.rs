@@ -182,6 +182,7 @@ impl ClusterGroup {
 
     fn try_acquire(&mut self) -> Result<Arc<ClusterState>, AcquireError> {
         // Least-loaded selection: the candidate with the most free slots wins.
+        // Could consider using Heap, though small Vec might be faster.
         let (index, state) = self
             .available
             .iter()
@@ -429,6 +430,10 @@ impl ClusterPool {
         F: FnOnce() -> Fut,
         Fut: Future<Output = u64>,
     {
+        // Race condition - the number of running on the engine side may change
+        // even by another thread acquiring another permit just when we are reconcilling.
+        // We don't want to call fetch() under the lock (inside `wait_group`), and we also
+        // can't because `fetch()` is async.
         let target = fetch().await;
 
         self.with_group(group, |cluster_group| {
