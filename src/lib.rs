@@ -223,9 +223,6 @@ impl ClusterGroup {
             .then_some(())
             .ok_or_else(|| AcquireError::Busy)?;
 
-        // Clone and shadow old variable
-        let state = state.clone();
-
         self.admissions
             .get(&state.name)
             .map(|c| c.fetch_add(1, Ordering::Relaxed));
