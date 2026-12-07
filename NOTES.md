@@ -26,11 +26,11 @@ I had fun doing this, so I went on a longer route.
 
 Machine (CPU and core count): MacBook Air M2 (4 Efficiency + 4 Performance CPU cores)
 
-| Bench | Before | After.1 | After.2 | After.3 | After.4 | After.5 | After.6 |
-|-------|--------|---------|---------|---------|---------|---------|---------|
-| acquire_release/1  | 556.73ns 1.7962Melem/s | 201.92 ns 4.9524 Melem/s | 134.60 ns 7.4295 Melem/s | 147.57 ns 6.7762 Melem/s | 127.33 ns 7.8535 Melem/s | 122.71 ns 8.1490 Melem/s | 124.97 ns 8.0020 Melem/s |
-| acquire_release/4  | 896.35ns 4.4625Melem/s | 1.2663 µs 3.1587 Melem/s | 852.99 ns 4.6894 Melem/s | 1.1996 µs 3.3343 Melem/s | 1.1556 µs 3.4615 Melem/s | 191.92 ns 20.842 Melem/s | 611.86 ns 6.5375 Melem/s |
-| acquire_release/16 | 5.6833 µs 2.8153 Melem/s | 15.253 µs 1.0490 Melem/s | 16.175 µs 989.17 Kelem/s | 17.115 µs 934.83 Kelem/s | 15.601 µs 1.0256 Melem/s | 715.05 ns 22.376 Melem/s | 2.3300 µs 6.8670 Melem/s |
+| Bench | Before | After.1 | After.2 | After.3 | After.4 | After.5 | After.6 | After.7 |
+|-------|--------|---------|---------|---------|---------|---------|---------|---------|
+| acquire_release/1  | 556.73ns 1.7962Melem/s | 201.92 ns 4.9524 Melem/s | 134.60 ns 7.4295 Melem/s | 147.57 ns 6.7762 Melem/s | 127.33 ns 7.8535 Melem/s | 122.71 ns 8.1490 Melem/s | 124.97 ns 8.0020 Melem/s | 126.26 ns 7.9200 Melem/s |
+| acquire_release/4  | 896.35ns 4.4625Melem/s | 1.2663 µs 3.1587 Melem/s | 852.99 ns 4.6894 Melem/s | 1.1996 µs 3.3343 Melem/s | 1.1556 µs 3.4615 Melem/s | 191.92 ns 20.842 Melem/s | 611.86 ns 6.5375 Melem/s | 625.27 ns 6.3972 Melem/s |
+| acquire_release/16 | 5.6833 µs 2.8153 Melem/s | 15.253 µs 1.0490 Melem/s | 16.175 µs 989.17 Kelem/s | 17.115 µs 934.83 Kelem/s | 15.601 µs 1.0256 Melem/s | 715.05 ns 22.376 Melem/s | 2.3300 µs 6.8670 Melem/s | 2.3154 µs 6.9101 Melem/s |
 
 Changes, and why each one helps (or didn't):
 
@@ -53,6 +53,8 @@ Changes, and why each one helps (or didn't):
     - Got rid of RwLock and brought `available` and `busy` back to single Vec of `clusters`.
 * After.6
     - Fixed transactionality of the `try_increment` and added transactionality to to `try_decrement`, to ensure we don't go below 0.
+* After.7
+    - Done a bit of cleanup
 
 All tests are green.
 

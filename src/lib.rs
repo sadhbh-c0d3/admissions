@@ -92,12 +92,13 @@ impl ClusterState {
     }
 
     fn set_max_running(&self, max_running: u64) {
-        // FIXME: Race condition!!!
+        // it's not a destructive race, but number of running instances might
+        // exceed max_running if we change it like this.
         self.max_running.store(max_running, Ordering::SeqCst);
     }
 
     fn set_running(&self, running: u64) {
-        // FIXME: Race condition!!!
+        // see comment in set_max_running
         self.running.store(running, Ordering::SeqCst);
     }
 
@@ -170,12 +171,26 @@ impl ClusterWaitGroup {
     }
 }
 
-struct ClusterGroupSet {
+struct ClusterGroupClusters {
     clusters: Vec<Arc<ClusterState>>,
 }
 
+impl ClusterGroupClusters {
+    fn find_best_candidate(&self) -> Option<&Arc<ClusterState>> {
+        // Least-loaded selection: the candidate with the most free slots wins.
+        // Could consider using Heap, though small Vec might be faster. Problem
+        // is that Heap would be mutated, and that would require lock and when
+        // we just do linear scan, multiple threads can proceed simultaneously.
+        self.clusters.iter().max_by_key(|c| c.available())
+    }
+
+    fn find(&self, name: &str) -> Option<&Arc<ClusterState>> {
+        self.clusters.iter().find(|s| s.name == name)
+    }
+}
+
 struct ClusterGroup {
-    set: ClusterGroupSet,
+    clusters: ClusterGroupClusters,
     wait_group: Arc<ClusterWaitGroup>,
     admissions: HashMap<String, AtomicU64>,
 }
@@ -183,7 +198,7 @@ struct ClusterGroup {
 impl ClusterGroup {
     fn new(clusters: &Vec<ClusterConfig>) -> Self {
         ClusterGroup {
-            set: ClusterGroupSet {
+            clusters: ClusterGroupClusters {
                 clusters: clusters
                     .iter()
                     .map(|c| Arc::new(ClusterState::new(c)))
@@ -197,13 +212,9 @@ impl ClusterGroup {
     }
 
     fn try_acquire(&self) -> Result<Arc<ClusterState>, AcquireError> {
-        // Least-loaded selection: the candidate with the most free slots wins.
-        // Could consider using Heap, though small Vec might be faster.
         let state = self
-            .set
             .clusters
-            .iter()
-            .max_by_key(|c| c.available())
+            .find_best_candidate()
             .ok_or_else(|| AcquireError::Busy)?;
 
         // First increment count of acquired permits.
@@ -223,42 +234,26 @@ impl ClusterGroup {
     }
 
     fn release(&self, name: &str) -> Result<(), ReleaseError> {
-        let was_busy = self.set.clusters.iter().find(|s| s.name == name).cloned();
+        let state = self
+            .clusters
+            .find(name)
+            .cloned()
+            .ok_or_else(|| ReleaseError::UnknownCluster)?;
 
-        match was_busy {
-            Some(state) => {
-                // Decrement count of acquired permits, and if cluster was busy move it
-                // back to available.
-                state
-                    .try_decrement()
-                    .then_some(())
-                    .ok_or_else(|| ReleaseError::DecrementError)?;
-            }
-            None => {
-                let state = self
-                    .set
-                    .clusters
-                    .iter()
-                    .find(|s| s.name == name)
-                    .ok_or_else(|| ReleaseError::UnknownCluster)?;
+        // Decrement count of acquired permits, and if cluster was busy move it
+        // back to available.
+        state
+            .try_decrement()
+            .then_some(())
+            .ok_or_else(|| ReleaseError::DecrementError)?;
 
-                // decrement acquired permits
-                state
-                    .try_decrement()
-                    .then_some(())
-                    .ok_or_else(|| ReleaseError::DecrementError)?;
-            }
-        }
-
-        // Need to notify whenever there is one released, because many could
-        // have queued waiting, and we could be releasing many in a batch, so
-        // we wouldn't necessarily be releasing from used to available.
+        // Notify task awaiting acquisition if any
         self.wait_group.notify.notify_one();
         Ok(())
     }
 
     fn find(&self, name: &str) -> Option<Arc<ClusterState>> {
-        self.set.clusters.iter().find(|s| s.name == name).cloned()
+        self.clusters.clusters.iter().find(|s| s.name == name).cloned()
     }
 }
 
