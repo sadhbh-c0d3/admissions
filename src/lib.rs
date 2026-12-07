@@ -166,6 +166,7 @@ struct ClusterGroup {
     available: Vec<Arc<ClusterState>>,
     busy: Vec<Arc<ClusterState>>,
     wait_group: Arc<ClusterWaitGroup>,
+    admissions: HashMap<String, u64>,
 }
 
 impl ClusterGroup {
@@ -177,6 +178,7 @@ impl ClusterGroup {
                 .collect(),
             busy: Vec::new(),
             wait_group: Arc::new(ClusterWaitGroup::new()),
+            admissions: HashMap::new(),
         }
     }
 
@@ -212,6 +214,8 @@ impl ClusterGroup {
             self.busy.push(state.clone());
         }
 
+        *self.admissions.entry(state.name.clone()).or_insert(0) += 1;
+
         Ok(state.clone())
     }
 
@@ -244,6 +248,7 @@ impl ClusterGroup {
                     .iter()
                     .find(|s| s.name == name)
                     .ok_or_else(|| ReleaseError::UnknownCluster)?;
+
                 // decrement acquired permits
                 state.decrement();
             }
@@ -266,14 +271,12 @@ impl ClusterGroup {
 
 pub struct ClusterPool {
     groups: RwLock<HashMap<String, ClusterGroup>>,
-    admissions: Mutex<HashMap<String, u64>>,
 }
 
 impl ClusterPool {
     pub fn new(config: PoolConfig) -> Arc<Self> {
         Arc::new(Self {
             groups: RwLock::new(build_groups(&config)),
-            admissions: Mutex::new(HashMap::new()),
         })
     }
 
@@ -312,13 +315,6 @@ impl ClusterPool {
 
         let state = acquire_res?;
         let name = state.name.clone();
-
-        *self
-            .admissions
-            .lock()
-            .unwrap()
-            .entry(format!("{group}/{name}"))
-            .or_insert(0) += 1;
 
         Ok(Permit {
             pool: Arc::clone(self),
@@ -398,12 +394,11 @@ impl ClusterPool {
 
     /// Total queries ever admitted to a cluster (a metric scraped by Prometheus).
     pub fn admissions(&self, group: &str, cluster: &str) -> u64 {
-        self.admissions
-            .lock()
-            .unwrap()
-            .get(&format!("{group}/{cluster}"))
-            .copied()
-            .unwrap_or(0)
+        self.with_group(group, |cluster_group| {
+            cluster_group.admissions.get(cluster).map(|x| *x)
+        })
+        .unwrap_or_default()
+        .unwrap_or_default()
     }
 
     /// Admin API: change a cluster's capacity at runtime.
