@@ -14,6 +14,9 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::Duration;
 
+use tokio::sync::Notify;
+use tokio::time::sleep_until;
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ClusterConfig {
     pub name: String,
@@ -51,6 +54,12 @@ pub enum AcquireError {
     Timeout,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ReleaseError {
+    /// `release` on state that wasn't acquired from current group
+    UnknownCluster,
+}
+
 #[derive(Debug)]
 struct ClusterState {
     name: String,
@@ -79,7 +88,19 @@ impl ClusterState {
         self.max_running() - self.running()
     }
 
+    fn set_max_running(&self, max_running: u64) {
+        // FIXME: Race condition!!!
+        self.max_running.store(max_running, Ordering::Relaxed);
+    }
+
+    fn set_running(&self, running: u64) {
+        // FIXME: Race condition!!!
+        self.running.store(running, Ordering::Relaxed);
+    }
+
     fn try_increment(&self) -> bool {
+        // This sequence of operations is not atomic, but we call
+        // try_increment() under write lock in ClusterGroup.
         let current = self.running.load(Ordering::Relaxed);
         if current >= self.max_running() {
             return false;
@@ -93,23 +114,137 @@ impl ClusterState {
     }
 }
 
-#[derive(Debug, Clone)]
-struct Candidate {
-    name: String,
-    available: u64,
+struct ClusterWaitGroup {
+    notify: Notify,
+    waiting: AtomicU64,
 }
 
-/// Least-loaded selection: the candidate with the most free slots wins.
-fn pick(candidates: &[Candidate]) -> Option<usize> {
-    candidates
-        .iter()
-        .enumerate()
-        .max_by_key(|(_, c)| c.available)
-        .map(|(i, _)| i)
+impl ClusterWaitGroup {
+    fn new() -> Self {
+        ClusterWaitGroup {
+            notify: Notify::new(),
+            waiting: AtomicU64::new(0),
+        }
+    }
+
+    fn begin_wait(&self) {
+        self.waiting.fetch_add(1, Ordering::Relaxed);
+    }
+
+    fn end_wait(&self) {
+        // TODO: what if we accidentally go below 0?
+        self.waiting.fetch_sub(1, Ordering::Relaxed);
+    }
+
+    fn waiting_count(&self) -> u64 {
+        self.waiting.load(Ordering::Relaxed)
+    }
+}
+
+struct ClusterGroup {
+    // Considerations
+    // We're moving from one to other, could use HashSet instead.
+    // We're searching for highest available, could use Heap.
+    // Vec is cheaper, and we use efficiency trick putting last element in place of removed one.
+    available: Vec<Arc<ClusterState>>,
+    busy: Vec<Arc<ClusterState>>,
+    wait_group: Arc<ClusterWaitGroup>,
+}
+
+impl ClusterGroup {
+    fn new(clusters: &Vec<ClusterConfig>) -> Self {
+        ClusterGroup {
+            available: clusters
+                .iter()
+                .map(|c| Arc::new(ClusterState::new(c)))
+                .collect(),
+            busy: Vec::new(),
+            wait_group: Arc::new(ClusterWaitGroup::new()),
+        }
+    }
+
+    fn try_acquire(&mut self) -> Result<Arc<ClusterState>, AcquireError> {
+        // Least-loaded selection: the candidate with the most free slots wins.
+        let (index, state) = self
+            .available
+            .iter()
+            .enumerate()
+            .max_by_key(|(_, c)| c.available())
+            .ok_or_else(|| AcquireError::Busy)?;
+
+        // First increment count of acquired permits.
+        state
+            .try_increment()
+            .then_some(())
+            .ok_or_else(|| AcquireError::Busy)?;
+
+        // Clone and shadow old variable
+        let state = state.clone();
+
+        // Move into busy set
+        if state.available() == 0 {
+            // Remove efficiently by replacing with last element
+            if let Some(last) = self.available.pop() {
+                if index != self.available.len() {
+                    self.available[index] = last;
+                }
+            } else {
+                self.available.clear();
+            }
+            self.busy.push(state.clone());
+        }
+
+        Ok(state.clone())
+    }
+
+    fn release(&mut self, name: &str) -> Result<(), ReleaseError> {
+        let was_busy = self
+            .busy
+            .iter()
+            .enumerate()
+            .find(|(_, s)| s.name == name)
+            .map(|(i, s)| (i, s.clone()));
+
+        match was_busy {
+            Some((index, state)) => {
+                // Decrement count of acquired permits, and if cluster was busy move it
+                // back to available.
+                state.decrement();
+
+                if let Some(last) = self.busy.pop() {
+                    if index != self.busy.len() {
+                        self.busy[index] = last;
+                    }
+                } else {
+                    self.busy.clear();
+                }
+                self.available.push(state.clone());
+                self.wait_group.notify.notify_one();
+            }
+            None => {
+                let state = self
+                    .available
+                    .iter()
+                    .find(|s| s.name == name)
+                    .ok_or_else(|| ReleaseError::UnknownCluster)?;
+                // decrement acquired permits
+                state.decrement();
+            }
+        }
+
+        Ok(())
+    }
+
+    fn find(&self, name: &str) -> Option<&Arc<ClusterState>> {
+        self.busy
+            .iter()
+            .chain(self.available.iter())
+            .find(|s| s.name == name)
+    }
 }
 
 pub struct ClusterPool {
-    groups: RwLock<HashMap<String, Vec<Arc<ClusterState>>>>,
+    groups: RwLock<HashMap<String, ClusterGroup>>,
     admissions: Mutex<HashMap<String, u64>>,
 }
 
@@ -121,39 +256,41 @@ impl ClusterPool {
         })
     }
 
-    fn clusters(&self, group: &str) -> Option<Vec<Arc<ClusterState>>> {
-        self.groups.read().unwrap().get(&group.to_string()).cloned()
+    fn with_group<F, R>(&self, group: &str, f: F) -> Option<R>
+    where
+        F: FnOnce(&ClusterGroup) -> R,
+    {
+        let guard = self
+            .groups
+            .read()
+            .expect("Failed to acquire read lock on the groups");
+        let clusters = guard.get(group);
+        clusters.map(f)
     }
 
-    fn find(&self, group: &str, cluster: &str) -> Option<Arc<ClusterState>> {
-        self.clusters(group)?
-            .into_iter()
-            .find(|c| c.name == cluster)
+    fn with_group_mut<F, R>(&self, group: &str, f: F) -> Option<R>
+    where
+        F: FnOnce(&mut ClusterGroup) -> R,
+    {
+        let mut guard = self
+            .groups
+            .write()
+            .expect("Failed to acquire read lock on the groups");
+        let clusters = guard.get_mut(group);
+        clusters.map(f)
     }
 
     /// Admit one query to the least-loaded cluster of `group`, or fail fast with `Busy`.
     pub fn try_acquire(self: &Arc<Self>, group: &str) -> Result<Permit, AcquireError> {
-        let clusters = self.clusters(group).ok_or(AcquireError::UnknownGroup)?;
+        // Under write lock perform acuire of best cluster in the group.
+        // We have to do whole operation under lock as it needs to be an atomic transaction.
+        let Some(acquire_res) = self.with_group_mut(group, |clusters| clusters.try_acquire())
+        else {
+            return Err(AcquireError::UnknownGroup);
+        };
 
-        let candidates: Vec<Candidate> = clusters
-            .iter()
-            .map(|c| Candidate {
-                name: c.name.clone(),
-                available: c.available(),
-            })
-            .filter(|c| c.available > 0)
-            .collect();
-
-        let chosen = pick(&candidates).ok_or(AcquireError::Busy)?;
-        let name = candidates[chosen].name.clone();
-        let state = clusters
-            .iter()
-            .find(|c| c.name == name)
-            .ok_or(AcquireError::Busy)?;
-
-        if !state.try_increment() {
-            return Err(AcquireError::Busy);
-        }
+        let state = acquire_res?;
+        let name = state.name.clone();
 
         *self
             .admissions
@@ -175,25 +312,68 @@ impl ClusterPool {
         group: &str,
         wait: Duration,
     ) -> Result<Permit, AcquireError> {
-        let _ = (group, wait);
-        todo!("Part 3")
+        // First, start optimistic, and try to acquire avoiding unnecessary search
+        let aquire_res = self.try_acquire(group);
+        match aquire_res {
+            Err(AcquireError::Busy) => {}
+            Err(err) => return Err(err),
+            Ok(res) => return Ok(res),
+        }
+
+        // Pessimistic, we need to wait until cluster is available, find group's notify.
+        let wait_group = self
+            .with_group(group, |cluster_group| cluster_group.wait_group.clone())
+            .ok_or_else(|| AcquireError::UnknownGroup)?;
+
+        // TODO: Would be good to have begin_wait() return some ClusterGroupWaitGuard implementing Drop
+        wait_group.begin_wait();
+
+        // Loop until timeout or permit acquired successfully
+        let timeout_at: tokio::time::Instant = tokio::time::Instant::now() + wait;
+        loop {
+            tokio::select! {
+                _ = sleep_until(timeout_at) => {
+                    wait_group.end_wait();
+                    return Err(AcquireError::Timeout);
+                }
+                _ = wait_group.notify.notified() => {
+                    // select notify signalled =>
+                    let aquire_res = self.try_acquire(group);
+                    match aquire_res {
+                        Err(AcquireError::Busy) => {}
+                        Err(err) => {
+                            wait_group.end_wait();
+                            return Err(err)
+                        },
+                        Ok(res) => {
+                            wait_group.end_wait();
+                            return Ok(res)
+                        },
+                    }
+                }
+            }
+        }
     }
 
     fn release(&self, group: &str, cluster: &str) {
-        if let Some(state) = self.find(group, cluster) {
-            state.decrement();
-        }
+        self.with_group_mut(group, |cluster_group| cluster_group.release(cluster))
+            .expect("Failed to find group")
+            .expect("Failed to release cluster")
     }
 
     /// Current running count for a cluster, or `None` if it is not in the current config.
     pub fn running(&self, group: &str, cluster: &str) -> Option<u64> {
-        self.find(group, cluster).map(|c| c.running())
+        self.with_group(group, |cluster_group| {
+            cluster_group.find(cluster).map(|x| x.running())
+        })?
     }
 
     /// Number of callers currently waiting inside `acquire_timeout` for `group`.
     pub fn queued(&self, group: &str) -> u64 {
-        let _ = group;
-        todo!("Part 3")
+        self.with_group(group, |cluster_group| {
+            cluster_group.wait_group.waiting_count()
+        })
+        .unwrap_or_default() // TODO: do we really want to return 0 if group not found?
     }
 
     /// Total queries ever admitted to a cluster (a metric scraped by Prometheus).
@@ -208,9 +388,11 @@ impl ClusterPool {
 
     /// Admin API: change a cluster's capacity at runtime.
     pub fn set_max_running(&self, group: &str, cluster: &str, max_running: u64) {
-        if let Some(state) = self.find(group, cluster) {
-            state.max_running.store(max_running, Ordering::Relaxed);
-        }
+        self.with_group_mut(group, |cluster_group| {
+            cluster_group
+                .find(cluster)
+                .map(|x| x.set_max_running(max_running))
+        });
     }
 
     /// Bonus: swap in a new config while queries are in flight.
@@ -229,19 +411,20 @@ impl ClusterPool {
         Fut: Future<Output = u64>,
     {
         let target = fetch().await;
-        if let Some(state) = self.find(group, cluster) {
-            state.running.store(target, Ordering::Relaxed);
-        }
+
+        self.with_group(group, |cluster_group| {
+            cluster_group.find(cluster).map(|c| c.set_running(target))
+        }); // ...we ignore the errors?
     }
 }
 
-fn build_groups(config: &PoolConfig) -> HashMap<String, Vec<Arc<ClusterState>>> {
+fn build_groups(config: &PoolConfig) -> HashMap<String, ClusterGroup> {
     config
         .groups
         .iter()
         .map(|(group, clusters)| {
-            let states = clusters.iter().map(|c| Arc::new(ClusterState::new(c))).collect();
-            (group.clone(), states)
+            let cluster_group = ClusterGroup::new(clusters);
+            (group.clone(), cluster_group)
         })
         .collect()
 }
