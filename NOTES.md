@@ -34,6 +34,8 @@ Changes, and why each one helps (or didn't):
     - Replaced RwLock for whole `groups` hashmap, with individual RwLocks for each ClusterGroup.
     - Placed `groups` into ArcSwap so that `reload()` is possible.
     - Surprisingly performance dropped as compard to After.2
+* After.4
+    - Moved RwLock inside ClusterGroup to hold ClusterGroupSet
 
 All tests are green.
 
