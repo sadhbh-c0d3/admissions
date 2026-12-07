@@ -11,9 +11,10 @@
 use std::collections::HashMap;
 use std::future::Future;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, RwLock};
+use std::sync::{Arc, RwLock};
 use std::time::Duration;
 
+use arc_swap::ArcSwap;
 use tokio::sync::Notify;
 use tokio::time::sleep_until;
 
@@ -158,34 +159,43 @@ impl ClusterWaitGroup {
     }
 }
 
-struct ClusterGroup {
+struct ClusterGroupSet {
     // Considerations
     // We're moving from one to other, could use HashSet instead.
     // We're searching for highest available, could use Heap.
     // Vec is cheaper, and we use efficiency trick putting last element in place of removed one.
     available: Vec<Arc<ClusterState>>,
     busy: Vec<Arc<ClusterState>>,
+}
+
+struct ClusterGroup {
+    set: RwLock<ClusterGroupSet>,
     wait_group: Arc<ClusterWaitGroup>,
-    admissions: HashMap<String, u64>,
+    admissions: HashMap<String, AtomicU64>,
 }
 
 impl ClusterGroup {
     fn new(clusters: &Vec<ClusterConfig>) -> Self {
         ClusterGroup {
-            available: clusters
-                .iter()
-                .map(|c| Arc::new(ClusterState::new(c)))
-                .collect(),
-            busy: Vec::new(),
+            set: RwLock::new(ClusterGroupSet {
+                available: clusters
+                    .iter()
+                    .map(|c| Arc::new(ClusterState::new(c)))
+                    .collect(),
+                busy: Vec::new(),
+            }),
             wait_group: Arc::new(ClusterWaitGroup::new()),
-            admissions: HashMap::new(),
+            admissions: HashMap::from_iter(
+                clusters.iter().map(|c| (c.name.clone(), AtomicU64::new(0))),
+            ),
         }
     }
 
-    fn try_acquire(&mut self) -> Result<Arc<ClusterState>, AcquireError> {
+    fn try_acquire(&self) -> Result<Arc<ClusterState>, AcquireError> {
         // Least-loaded selection: the candidate with the most free slots wins.
         // Could consider using Heap, though small Vec might be faster.
         let (index, state) = self
+            .set
             .available
             .iter()
             .enumerate()
@@ -214,12 +224,14 @@ impl ClusterGroup {
             self.busy.push(state.clone());
         }
 
-        *self.admissions.entry(state.name.clone()).or_insert(0) += 1;
+        self.admissions
+            .get(&state.name)
+            .map(|c| c.fetch_add(1, Ordering::Relaxed));
 
         Ok(state.clone())
     }
 
-    fn release(&mut self, name: &str) -> Result<(), ReleaseError> {
+    fn release(&self, name: &str) -> Result<(), ReleaseError> {
         let was_busy = self
             .busy
             .iter()
@@ -270,13 +282,13 @@ impl ClusterGroup {
 }
 
 pub struct ClusterPool {
-    groups: RwLock<HashMap<String, ClusterGroup>>,
+    groups: ArcSwap<HashMap<String, ClusterGroup>>,
 }
 
 impl ClusterPool {
     pub fn new(config: PoolConfig) -> Arc<Self> {
         Arc::new(Self {
-            groups: RwLock::new(build_groups(&config)),
+            groups: ArcSwap::from_pointee(build_groups(&config)),
         })
     }
 
@@ -284,32 +296,16 @@ impl ClusterPool {
     where
         F: FnOnce(&ClusterGroup) -> R,
     {
-        let guard = self
-            .groups
-            .read()
-            .expect("Failed to acquire read lock on the groups");
-        let clusters = guard.get(group);
-        clusters.map(f)
-    }
-
-    fn with_group_mut<F, R>(&self, group: &str, f: F) -> Option<R>
-    where
-        F: FnOnce(&mut ClusterGroup) -> R,
-    {
-        let mut guard = self
-            .groups
-            .write()
-            .expect("Failed to acquire read lock on the groups");
-        let clusters = guard.get_mut(group);
-        clusters.map(f)
+        let groups = self.groups.load_full();
+        let cluster_group = groups.get(group)?;
+        Some(f(cluster_group))
     }
 
     /// Admit one query to the least-loaded cluster of `group`, or fail fast with `Busy`.
     pub fn try_acquire(self: &Arc<Self>, group: &str) -> Result<Permit, AcquireError> {
         // Under write lock perform acuire of best cluster in the group.
         // We have to do whole operation under lock as it needs to be an atomic transaction.
-        let Some(acquire_res) = self.with_group_mut(group, |clusters| clusters.try_acquire())
-        else {
+        let Some(acquire_res) = self.with_group(group, |clusters| clusters.try_acquire()) else {
             return Err(AcquireError::UnknownGroup);
         };
 
@@ -372,7 +368,7 @@ impl ClusterPool {
     }
 
     fn release(&self, group: &str, cluster: &str) {
-        self.with_group_mut(group, |cluster_group| cluster_group.release(cluster))
+        self.with_group(group, |cluster_group| cluster_group.release(cluster))
             .expect("Failed to find group")
             .expect("Failed to release cluster")
     }
@@ -395,7 +391,10 @@ impl ClusterPool {
     /// Total queries ever admitted to a cluster (a metric scraped by Prometheus).
     pub fn admissions(&self, group: &str, cluster: &str) -> u64 {
         self.with_group(group, |cluster_group| {
-            cluster_group.admissions.get(cluster).map(|x| *x)
+            cluster_group
+                .admissions
+                .get(cluster)
+                .map(|x| x.load(Ordering::Relaxed))
         })
         .unwrap_or_default()
         .unwrap_or_default()
@@ -403,7 +402,7 @@ impl ClusterPool {
 
     /// Admin API: change a cluster's capacity at runtime.
     pub fn set_max_running(&self, group: &str, cluster: &str, max_running: u64) {
-        self.with_group_mut(group, |cluster_group| {
+        self.with_group(group, |cluster_group| {
             cluster_group
                 .find(cluster)
                 .map(|x| x.set_max_running(max_running))
@@ -415,7 +414,7 @@ impl ClusterPool {
     /// A cluster keeps its identity across reloads by (group, name). Clusters removed
     /// from the config take no new queries; clusters added to it take traffic at once.
     pub fn reload(&self, config: PoolConfig) {
-        *self.groups.write().unwrap() = build_groups(&config);
+        self.groups.rcu(|_| build_groups(&config));
     }
 
     /// Bonus: correct a cluster's running counter against the engine's own count.
