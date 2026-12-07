@@ -9,6 +9,19 @@
 | INC-3 | | | |
 | INC-4 | | | |
 
+I haven't looked into these. Primarily making code pass tests that were included and working on getting best performance.
+
+I found this interesting. I made 6 versions to find best performance, and results at the end have surprised me.
+However I think I should have expected that moving Arc's between two Vec's won't help performance, and will only 
+make it worse due to required locking.
+
+Eventually I went back to having single Vec, and O(n) scan for max available, however I removed RwLock from the HashMap
+and replaced with ArcSwap, which allows for concurrent lock-free readonly access. Had to use ArcSwap to support reload.
+In fact ArcSwap is specifically suitable for such cases, where state is rebuilt when configuration is reloaded, and
+otherwise stays immutable.
+
+I had fun doing this, so I went on a longer route.
+
 ## Part 2: Performance
 
 Machine (CPU and core count): MacBook Air M2 (4 Efficiency + 4 Performance CPU cores)
