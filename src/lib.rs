@@ -178,10 +178,18 @@ struct ClusterGroupClusters {
 impl ClusterGroupClusters {
     fn find_best_candidate(&self) -> Option<&Arc<ClusterState>> {
         // Least-loaded selection: the candidate with the most free slots wins.
+        // Only clusters with free capacity are candidates; if there are none,
+        // the group is busy. Selection is just a hint, so `try_acquire` retries
+        // if another thread takes the chosen cluster's slot first.
         // Could consider using Heap, though small Vec might be faster. Problem
         // is that Heap would be mutated, and that would require lock and when
         // we just do linear scan, multiple threads can proceed simultaneously.
-        self.clusters.iter().max_by_key(|c| c.available())
+        self.clusters
+            .iter()
+            .map(|cluster| (cluster, cluster.available()))
+            .filter(|(_, available)| *available > 0)
+            .max_by_key(|(_, available)| *available)
+            .map(|(cluster, _)| cluster)
     }
 
     fn find(&self, name: &str) -> Option<&Arc<ClusterState>> {
@@ -212,22 +220,25 @@ impl ClusterGroup {
     }
 
     fn try_acquire(&self) -> Result<Arc<ClusterState>, AcquireError> {
-        let state = self
-            .clusters
-            .find_best_candidate()
-            .ok_or_else(|| AcquireError::Busy)?;
+        loop {
+            let state = self
+                .clusters
+                .find_best_candidate()
+                .ok_or_else(|| AcquireError::Busy)?;
 
-        // First increment count of acquired permits.
-        state
-            .try_increment()
-            .then_some(())
-            .ok_or_else(|| AcquireError::Busy)?;
+            // The candidate is only a hint: another thread may have taken its
+            // last free slot since it was selected. In that case retry the
+            // selection instead of treating the whole group as busy.
+            if !state.try_increment() {
+                continue;
+            }
 
-        self.admissions
-            .get(&state.name)
-            .map(|c| c.fetch_add(1, Ordering::Relaxed));
+            self.admissions
+                .get(&state.name)
+                .map(|c| c.fetch_add(1, Ordering::Relaxed));
 
-        Ok(state.clone())
+            return Ok(state.clone());
+        }
     }
 
     fn release(&self, name: &str) -> Result<(), ReleaseError> {

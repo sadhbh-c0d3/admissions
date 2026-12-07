@@ -1,6 +1,5 @@
 sadhbh@Mac exercise % cargo bench
-   Compiling admission v0.1.0 (/Users/sadhbh/src/lakeops/exercise)
-    Finished `bench` profile [optimized] target(s) in 1.55s
+    Finished `bench` profile [optimized] target(s) in 0.06s
      Running unittests src/lib.rs (target/release/deps/admission-307fba3f048b3b03)
 
 running 0 tests
@@ -9,27 +8,20 @@ test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; fini
 
      Running benches/admission.rs (target/release/deps/admission-a0ff656414fc4970)
 Gnuplot not found, using plotters backend
-acquire_release/1       time:   [121.01 ns 121.24 ns 121.51 ns]
-                        thrpt:  [8.2297 Melem/s 8.2479 Melem/s 8.2635 Melem/s]
-                 change:
-                        time:   [-1.2758% -0.0423% +1.3599%] (p = 0.95 > 0.05)
-                        thrpt:  [-1.3416% +0.0423% +1.2923%]
-                        No change in performance detected.
-Found 9 outliers among 100 measurements (9.00%)
+acquire_release/1       time:   [122.04 ns 122.43 ns 122.89 ns]
+                        thrpt:  [8.1375 Melem/s 8.1681 Melem/s 8.1940 Melem/s]
+Found 11 outliers among 100 measurements (11.00%)
+  3 (3.00%) low mild
   4 (4.00%) high mild
-  5 (5.00%) high severe
-acquire_release/4       time:   [607.54 ns 608.63 ns 609.75 ns]
-                        thrpt:  [6.5600 Melem/s 6.5722 Melem/s 6.5840 Melem/s]
-                 change:
-                        time:   [-0.7501% +0.1240% +1.1147%] (p = 0.80 > 0.05)
-                        thrpt:  [-1.1024% -0.1239% +0.7557%]
-                        No change in performance detected.
-Found 8 outliers among 100 measurements (8.00%)
+  4 (4.00%) high severe
+acquire_release/4       time:   [606.02 ns 612.34 ns 620.62 ns]
+                        thrpt:  [6.4451 Melem/s 6.5323 Melem/s 6.6004 Melem/s]
+Found 12 outliers among 100 measurements (12.00%)
   2 (2.00%) high mild
-  6 (6.00%) high severe
-acquire_release/16      time:   [2.1055 µs 2.2378 µs 2.3549 µs]
-                        thrpt:  [6.7943 Melem/s 7.1499 Melem/s 7.5990 Melem/s]
+  10 (10.00%) high severe
+acquire_release/16      time:   [1.8630 µs 1.9684 µs 2.0659 µs]
+                        thrpt:  [7.7449 Melem/s 8.1283 Melem/s 8.5882 Melem/s]
                  change:
-                        time:   [-17.409% -7.4933% +2.2930%] (p = 0.15 > 0.05)
-                        thrpt:  [-2.2416% +8.1002% +21.079%]
+                        time:   [-21.940% -11.463% +0.4428%] (p = 0.06 > 0.05)
+                        thrpt:  [-0.4408% +12.947% +28.107%]
                         No change in performance detected.
