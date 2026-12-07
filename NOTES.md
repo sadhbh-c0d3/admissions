@@ -4,8 +4,9 @@
 
 - All public tests pass: `cargo test --no-fail-fast` runs 13 tests
   (`smoke.rs`, `waiting.rs`, and the four incident regressions in `incidents.rs`).
-- `acquire_release/16` improved from **2.82 to 8.13 Melem/s** on this machine
-  (2.9×; run-to-run noise on the laptop is significant).
+- Final benchmark on this machine: **16.76 / 9.25 / 5.19 Melem/s** at
+  1 / 4 / 16 threads (9.3× / 2.1× / 1.8× versus the starter code).
+  Run-to-run noise on the laptop is significant.
 - INC-1 through INC-4 are fixed. The optional INC-5/INC-6 bonus is not implemented;
   the known defects are documented below rather than claimed as fixed.
 
@@ -50,14 +51,17 @@ they fail there, and pass on the current code.
 
 | Bench | Before | Final | Speedup |
 |-------|--------|-------|---------|
-| `acquire_release/1`  | 556.73 ns · 1.80 Melem/s | 122.43 ns · 8.17 Melem/s | **4.55×** |
-| `acquire_release/4`  | 896.35 ns · 4.46 Melem/s | 612.34 ns · 6.53 Melem/s | **1.46×** |
-| `acquire_release/16` | 5.6833 µs · 2.82 Melem/s | 1.9684 µs · 8.13 Melem/s | **2.89×** |
+| `acquire_release/1`  | 556.73 ns · 1.80 Melem/s | 59.66 ns · 16.76 Melem/s | **9.31×** |
+| `acquire_release/4`  | 896.35 ns · 4.46 Melem/s | 432.59 ns · 9.25 Melem/s | **2.07×** |
+| `acquire_release/16` | 5.6833 µs · 2.82 Melem/s | 3.0843 µs · 5.19 Melem/s | **1.84×** |
 
-The 3× target is borderline on this machine: the final run is 2.9× on `/16`, and
-repeated runs of the same code varied between roughly 6.9 and 8.1 Melem/s. The
-large improvement is real; the exact ratio is limited by laptop scheduling noise.
-Raw runs are in `bench_start.txt` and `bench_end.txt`.
+These are the current `rewrite` numbers from `tests_results.txt`. The single-threaded
+case is well past the 3× target, but `/4` and `/16` are not: the current design keeps
+a per-group `SegQueue` of clusters with free capacity and clones an `Arc<Cluster>` per
+operation, whereas the earlier scan-based versions reached 8.13 Melem/s at `/16`
+(2.9×). The queue removes the scan from the fast path and wins at low concurrency, but
+its shared-queue CAS traffic costs throughput at 16 threads. Run-to-run variation on
+the laptop is significant; raw output is in `tests_results.txt`.
 
 ### Experiment history
 
@@ -75,6 +79,7 @@ Throughput in Melem/s:
 | After.7 | 7.92 | 6.40 | 6.91 | Cleanup |
 | After.8 | 8.25 | 6.57 | 7.15 | `reload` identity preservation and small counter tweaks |
 | After.9 | 8.17 | 6.53 | 8.13 | Incident fixes: filter candidates by free capacity and retry on a lost CAS |
+| Rewrite (queue) | 16.76 | 9.25 | 5.19 | Per-cluster atomics; `available` `SegQueue` holding only clusters with free capacity; no group lock on the hot path |
 
 After.5's `/4` and `/16` numbers are anomalously high and were not reproduced. That
 build also failed the lost-wakeup test, so I treat After.6 as the first correct
@@ -89,6 +94,11 @@ lock-free version and After.6+ as the meaningful comparison.
   clusters, per-group locks, and lock-per-group all added mutable shared state. Under
   16 threads the lock cost dominated the O(n) scan cost. This is the main lesson:
   a theoretically better data structure loses if it needs a lock on every operation.
+- **The queue rewrite changes that trade-off.** Removing the group lock and keeping a
+  lock-free `SegQueue` of clusters with free capacity raised `/1` (8.17 → 16.76) and
+  `/4` (6.53 → 9.25), but `/16` fell from 8.13 to 5.19 Melem/s. At high thread counts
+  the shared queue's CAS traffic costs more than the scan it replaced, so the scan is
+  still the better choice for the 16-thread target on this machine.
 - **Atomic accounting (After.6) costs a little but is mandatory.** `fetch_update`
   makes cap enforcement linearizable; the guarded decrement prevents underflow.
 - **Moving `admissions` into each group** removed the global `Mutex` from every
