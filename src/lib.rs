@@ -11,13 +11,12 @@
 use std::cell::UnsafeCell;
 use std::collections::HashMap;
 use std::future::Future;
-use std::mem;
 use std::sync::atomic::{AtomicIsize, AtomicU64, AtomicU8, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
 use arc_swap::ArcSwap;
-use crossbeam::queue::{ArrayQueue, SegQueue};
+use crossbeam::queue::SegQueue;
 use tokio::sync::Notify;
 use tokio::time::{sleep_until, Instant};
 
@@ -317,6 +316,34 @@ impl<const N: usize> RingBWritePos<N> {
         buffer_pos
     }
 
+    /// Reserve a write slot without waiting for space.
+    ///
+    /// Returns `None` when the ring is full.
+    pub unsafe fn try_begin_write(&mut self) -> Option<isize> {
+        loop {
+            let next = (*self.ringb).next_write_pos.load(Ordering::Acquire);
+            self.current_write_pos = next.unchecked_add(1);
+
+            if self.available_write() < 1 {
+                return None;
+            }
+
+            if (*self.ringb)
+                .next_write_pos
+                .compare_exchange(
+                    next,
+                    self.current_write_pos,
+                    Ordering::Release,
+                    Ordering::Acquire,
+                )
+                .is_ok()
+            {
+                let buffer_pos = self.current_write_pos & usize::cast_signed(N).unchecked_sub(1);
+                return Some(buffer_pos);
+            }
+        }
+    }
+
     pub unsafe fn commit_write(&mut self) {
         let last_write_pos = self.current_write_pos.unchecked_sub(1);
         while (*self.ringb)
@@ -363,6 +390,34 @@ impl<const N: usize> RingBReadPos<N> {
         buffer_pos
     }
 
+    /// Reserve a read slot without waiting for data.
+    ///
+    /// Returns `None` when the ring is empty.
+    pub unsafe fn try_begin_read(&mut self) -> Option<isize> {
+        loop {
+            let next = (*self.ringb).next_read_pos.load(Ordering::Acquire);
+            self.current_read_pos = next.unchecked_add(1);
+
+            if self.available_read() < 1 {
+                return None;
+            }
+
+            if (*self.ringb)
+                .next_read_pos
+                .compare_exchange(
+                    next,
+                    self.current_read_pos,
+                    Ordering::Release,
+                    Ordering::Acquire,
+                )
+                .is_ok()
+            {
+                let buffer_pos = self.current_read_pos & usize::cast_signed(N).unchecked_sub(1);
+                return Some(buffer_pos);
+            }
+        }
+    }
+
     pub unsafe fn commit_read(&mut self) {
         let last_read_pos = self.current_read_pos - 1;
         while (*self.ringb)
@@ -380,25 +435,23 @@ impl<const N: usize> RingBReadPos<N> {
 
 pub struct RingBStreamData<T, const N: usize> {
     ringb: UnsafeCell<RingB<N>>,
-    data: UnsafeCell<[T; N]>,
-}
-
-impl<T: Default, const N: usize> RingBStreamData<T, N> {
-    pub fn new() -> Self {
-        Self {
-            ringb: UnsafeCell::new(RingB::new()),
-            data: UnsafeCell::new(std::array::from_fn(|_| T::default()))
-        }
-    }
+    data: UnsafeCell<[Option<T>; N]>,
 }
 
 impl<T, const N: usize> RingBStreamData<T, N> {
+    pub fn new() -> Self {
+        Self {
+            ringb: UnsafeCell::new(RingB::new()),
+            data: UnsafeCell::new(std::array::from_fn(|_| None)),
+        }
+    }
+
     pub unsafe fn get_ringb(&self) -> *mut RingB<N> {
         self.ringb.get()
     }
 
     #[allow(clippy::mut_from_ref)]
-    pub unsafe fn get_at(&self, index: isize) -> &mut T {
+    pub unsafe fn get_at(&self, index: isize) -> &mut Option<T> {
         let ptr = self.data.get();
         &mut (*ptr)[isize::cast_unsigned(index)]
     }
@@ -428,17 +481,19 @@ impl<T, const N: usize> Clone for RingBStream<T, N> {
 
 // SAFETY: `RingBStream` only shares the ring state. Reader and writer handles
 // are created and used on one thread, so they are intentionally not `Send`.
+// `&RingBStream` can be shared: every `reader()`/`writer()` gets its own cursor,
+// and the ring protocol hands each slot to one thread at a time. `T: Send` is
+// required because a value moves from a writer thread to a reader thread.
 unsafe impl<T: Send, const N: usize> Send for RingBStream<T, N> {}
+unsafe impl<T: Send, const N: usize> Sync for RingBStream<T, N> {}
 
-impl<T: Default, const N: usize> RingBStream<T, N> {
+impl<T, const N: usize> RingBStream<T, N> {
     pub fn new() -> Self {
         Self {
             data: Arc::new(RingBStreamData::new()),
         }
     }
-}
 
-impl<T, const N: usize> RingBStream<T, N> {
     pub fn reader<'a>(&'a self) -> RingBStreamReader<'a, T, N> {
         RingBStreamReader::new(&self.data)
     }
@@ -461,9 +516,27 @@ impl<'a, T, const N: usize> RingBStreamReader<'a, T, N> {
     pub fn pop(&mut self) -> T {
         unsafe {
             let pos = self.ringb_read_pos.begin_read();
-            let item = mem::transmute_copy(self.data.get_at(pos));
+            let item = self
+                .data
+                .get_at(pos)
+                .take()
+                .expect("ring buffer slot is empty");
             self.ringb_read_pos.commit_read();
             item
+        }
+    }
+
+    /// Pop without waiting. Returns `None` when the ring is empty.
+    pub fn try_pop(&mut self) -> Option<T> {
+        unsafe {
+            let pos = self.ringb_read_pos.try_begin_read()?;
+            let item = self
+                .data
+                .get_at(pos)
+                .take()
+                .expect("ring buffer slot is empty");
+            self.ringb_read_pos.commit_read();
+            Some(item)
         }
     }
 }
@@ -481,12 +554,23 @@ impl<'a, T, const N: usize> RingBStreamWriter<'a, T, N> {
     pub fn push(&mut self, value: T) {
         unsafe {
             let pos = self.ringb_write_pos.begin_write();
-            *self.data.get_at(pos) = value;
+            *self.data.get_at(pos) = Some(value);
             self.ringb_write_pos.commit_write();
         }
     }
-}
 
+    /// Push without waiting. Returns `false` when the ring is full.
+    pub fn try_push(&mut self, value: T) -> bool {
+        unsafe {
+            let Some(pos) = self.ringb_write_pos.try_begin_write() else {
+                return false;
+            };
+            *self.data.get_at(pos) = Some(value);
+            self.ringb_write_pos.commit_write();
+            true
+        }
+    }
+}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ClusterConfig {
@@ -711,12 +795,17 @@ impl Drop for WaiterGuard {
     }
 }
 
+/// Per-group cluster queues are fixed-capacity ring buffers. The capacity must
+/// be a power of two. Entries beyond it are dropped, and the empty-queue scan
+/// still finds clusters with free capacity.
+const CLUSTER_QUEUE_CAPACITY: usize = 256;
+
 struct ClusterGroup {
     clusters: HashMap<String, Arc<Cluster>>,
     /// Clusters with more than 50% of their capacity free.
-    available: ArrayQueue<Arc<Cluster>>,
+    available: RingBStream<Arc<Cluster>, CLUSTER_QUEUE_CAPACITY>,
     /// Clusters with at most 50% of their capacity free, but not full.
-    ready: ArrayQueue<Arc<Cluster>>,
+    ready: RingBStream<Arc<Cluster>, CLUSTER_QUEUE_CAPACITY>,
     awaiter: Arc<ClusterGroupAwaiter>,
 }
 
@@ -747,16 +836,14 @@ impl ClusterGroup {
             .map(|group| Arc::clone(&group.awaiter))
             .unwrap_or_else(|| Arc::new(ClusterGroupAwaiter::default()));
 
-        // Normally there is at most one entry per cluster, so `clusters.len()`
-        // is the exact bound. The empty-queue scan can briefly enqueue a
-        // cluster a second time under heavy contention, so leave headroom;
-        // `enqueue_by_capacity` drops a push only if that headroom is exceeded.
-        let capacity = clusters.len().saturating_mul(4).max(1);
+        // Normally there is at most one entry per cluster. The empty-queue scan
+        // can briefly enqueue a cluster a second time under heavy contention, so
+        // the ring has headroom; `enqueue_by_capacity` drops a push when full.
 
         let group = Self {
             clusters,
-            available: ArrayQueue::new(capacity),
-            ready: ArrayQueue::new(capacity),
+            available: RingBStream::new(),
+            ready: RingBStream::new(),
             awaiter,
         };
 
@@ -775,10 +862,12 @@ impl ClusterGroup {
             return;
         }
 
+        // Non-blocking: a full ring drops this entry. The empty-queue scan
+        // still finds clusters with free capacity.
         if capacity > max_running / 2 {
-            let _ = self.available.push(Arc::clone(cluster));
+            let _ = self.available.writer().try_push(Arc::clone(cluster));
         } else {
-            let _ = self.ready.push(Arc::clone(cluster));
+            let _ = self.ready.writer().try_push(Arc::clone(cluster));
         }
     }
 
@@ -792,7 +881,8 @@ impl ClusterGroup {
 
     fn try_acquire(&self) -> Result<(Arc<Cluster>, String), AcquireError> {
         loop {
-            if let Some(cluster) = timed!(QUEUE_POP_NS, { self.available.pop() }) {
+            // Non-blocking: the admission path must not idle on an empty ring.
+            if let Some(cluster) = timed!(QUEUE_POP_NS, { self.available.reader().try_pop() }) {
                 if let Some(name) = self.try_admit(&cluster) {
                     return Ok((cluster, name));
                 }
@@ -804,7 +894,7 @@ impl ClusterGroup {
 
             // `available` is empty: rotate through `ready`, reclassifying each
             // cluster after the admission.
-            while let Some(cluster) = timed!(QUEUE_POP_NS, { self.ready.pop() }) {
+            while let Some(cluster) = timed!(QUEUE_POP_NS, { self.ready.reader().try_pop() }) {
                 if let Some(name) = self.try_admit(&cluster) {
                     return Ok((cluster, name));
                 }

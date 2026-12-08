@@ -14,6 +14,47 @@ fn push_then_pop_i32() {
     assert_eq!(reader.pop(), 42);
 }
 
+#[test]
+fn non_copy_values_round_trip() {
+    let stream = RingBStream::<String, 16>::new();
+    let mut writer = stream.writer();
+    let mut reader = stream.reader();
+
+    writer.push(String::from("hello"));
+
+    assert_eq!(reader.pop(), "hello");
+}
+
+#[test]
+fn try_pop_returns_none_when_empty() {
+    let stream = RingBStream::<i32, 16>::new();
+    let mut writer = stream.writer();
+    let mut reader = stream.reader();
+
+    assert_eq!(reader.try_pop(), None);
+    assert!(writer.try_push(7));
+    assert_eq!(reader.try_pop(), Some(7));
+    assert_eq!(reader.try_pop(), None);
+}
+
+#[test]
+fn try_push_stops_when_full() {
+    let stream = RingBStream::<i32, 16>::new();
+    let mut writer = stream.writer();
+    let mut reader = stream.reader();
+
+    for item in 0..16 {
+        assert!(writer.try_push(item));
+    }
+    assert!(!writer.try_push(16));
+
+    for item in 0..16 {
+        assert_eq!(reader.try_pop(), Some(item));
+    }
+    assert!(writer.try_push(16));
+    assert_eq!(reader.try_pop(), Some(16));
+}
+
 const CAPACITY: usize = 256;
 const ITEMS_PER_PRODUCER: usize = 256;
 

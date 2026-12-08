@@ -1,27 +1,30 @@
-sadhbh@Mac exercise % cargo bench
-    Finished `bench` profile [optimized] target(s) in 0.06s
-     Running unittests src/lib.rs (target/release/deps/admission-307fba3f048b3b03)
-
-running 0 tests
-
-test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
-
-     Running benches/admission.rs (target/release/deps/admission-a0ff656414fc4970)
+     Running benches/admission.rs (target/release/deps/admission-fc3009a284e567dd)
 Gnuplot not found, using plotters backend
-acquire_release/1       time:   [122.04 ns 122.43 ns 122.89 ns]
-                        thrpt:  [8.1375 Melem/s 8.1681 Melem/s 8.1940 Melem/s]
-Found 11 outliers among 100 measurements (11.00%)
-  3 (3.00%) low mild
-  4 (4.00%) high mild
-  4 (4.00%) high severe
-acquire_release/4       time:   [606.02 ns 612.34 ns 620.62 ns]
-                        thrpt:  [6.4451 Melem/s 6.5323 Melem/s 6.6004 Melem/s]
-Found 12 outliers among 100 measurements (12.00%)
-  2 (2.00%) high mild
-  10 (10.00%) high severe
-acquire_release/16      time:   [1.8630 µs 1.9684 µs 2.0659 µs]
-                        thrpt:  [7.7449 Melem/s 8.1283 Melem/s 8.5882 Melem/s]
+acquire_release/1       time:   [49.405 ns 49.434 ns 49.468 ns]
+                        thrpt:  [20.215 Melem/s 20.229 Melem/s 20.241 Melem/s]
                  change:
-                        time:   [-21.940% -11.463% +0.4428%] (p = 0.06 > 0.05)
-                        thrpt:  [-0.4408% +12.947% +28.107%]
+                        time:   [-0.0994% +0.4999% +1.1495%] (p = 0.12 > 0.05)
+                        thrpt:  [-1.1364% -0.4974% +0.0995%]
                         No change in performance detected.
+Found 11 outliers among 100 measurements (11.00%)
+  4 (4.00%) high mild
+  7 (7.00%) high severe
+acquire_release/4       time:   [513.83 ns 514.94 ns 516.15 ns]
+                        thrpt:  [7.7498 Melem/s 7.7679 Melem/s 7.7846 Melem/s]
+                 change:
+                        time:   [-0.4237% -0.1091% +0.2129%] (p = 0.51 > 0.05)
+                        thrpt:  [-0.2125% +0.1093% +0.4255%]
+                        No change in performance detected.
+Found 7 outliers among 100 measurements (7.00%)
+  5 (5.00%) high mild
+  2 (2.00%) high severe
+acquire_release/8       time:   [1.7417 µs 1.8090 µs 1.8721 µs]
+                        thrpt:  [4.2733 Melem/s 4.4223 Melem/s 4.5933 Melem/s]
+                 change:
+                        time:   [-8.7819% +1.9151% +14.464%] (p = 0.74 > 0.05)
+                        thrpt:  [-12.636% -1.8791% +9.6273%]
+                        No change in performance detected.
+Found 7 outliers among 100 measurements (7.00%)
+  7 (7.00%) low mild
+Benchmarking acquire_release/16: Warming up for 3.0000 s^C
+

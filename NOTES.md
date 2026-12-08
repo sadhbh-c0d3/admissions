@@ -2,16 +2,17 @@
 
 ## Status
 
-- All public tests pass: `cargo test --no-fail-fast` runs 15 tests
+- All public tests pass: `cargo test --no-fail-fast` runs 18 tests
   (`smoke.rs`, `waiting.rs`, the four incident regressions in `incidents.rs`, and the
-  two ring-buffer tests in `ringb.rs`).
-- Current hot path: two per-group `ArrayQueue<Arc<Cluster>>` lists — `available`
-  for clusters with more than 50% of capacity free, `ready` for the rest — plus
-  per-cluster `AtomicU64` counters (`running`, `max_running`, `admissions`).
-  `try_acquire` and `release` take no locks.
+  five ring-buffer tests in `ringb.rs`).
+- Current hot path: two per-group `RingBStream<Arc<Cluster>, 256>` ring buffers —
+  `available` for clusters with more than 50% of capacity free, `ready` for the
+  rest — plus per-cluster `AtomicU64` counters (`running`, `max_running`,
+  `admissions`). `try_acquire` and `release` take no locks.
 - Final benchmark on this machine: **16.63 / 9.01 / 5.05 Melem/s** at
-  1 / 4 / 16 threads (9.2× / 2.0× / 1.8× versus the starter code).
-  Run-to-run noise on the laptop is significant.
+  1 / 4 / 16 threads (9.2× / 2.0× / 1.8× versus the starter code). That run used
+  the earlier `ArrayQueue` queues; the current ring-buffer build has not been
+  re-benchmarked. Run-to-run noise on the laptop is significant.
 - INC-1 through INC-4 are fixed. INC-5 (`reconcile`) is not fixed. INC-6
   (`reload`) is improved for clusters that keep their identity, but in-flight
   permits and removed/re-added clusters are not fully handled.
@@ -50,6 +51,8 @@ they fail there, and pass on the current code.
 ### Setup
 
 - Machine: **MacBook Air M2**, 4 performance + 4 efficiency cores (8 cores total).
+  The benchmark runs 1, 4, 8, and 16 thread cases; 8 is the parallel limit and 16
+  is oversubscribed.
 - Rust stable, `--release` benchmark profile.
 - Benchmark: one `try_acquire` + `release`, with 8 clusters and 20 tenant groups.
   Cluster capacity is deliberately large (`1_000_000`), so this measures admission
@@ -417,18 +420,28 @@ variants are not ported.
   `next_read_pos` and `last_read_pos`. The atomic orderings are unchanged from
   the C version.
 - `RingBStream<T, N>` owns the shared `Arc<RingBStreamData<T, N>>` (the ring plus a
-  `[T; N]` slot array). `reader()` and `writer()` create thread-local handles.
-  `push` and `pop` take `&mut self` because each handle owns its single cursor.
-  `RingBStream` is `Clone + Send`; the reader/writer handles are deliberately
-  neither `Send` nor `Sync`, so they are created and used on one thread.
-- `pop` uses `mem::transmute_copy`, which is only sound for `Copy` values even
-  though the bound is `T: Default`. That is a known latent soundness issue.
+  `[Option<T>; N]` slot array). `reader()` and `writer()` create thread-local
+  handles that borrow the stream. `push` and `pop` take `&mut self` because each
+  handle owns its single cursor. `RingBStream` is `Clone + Send + Sync`; the
+  reader/writer handles are deliberately neither `Send` nor `Sync`, so they are
+  created and used on one thread.
+- `try_push` / `try_pop` reserve a slot with a CAS and return immediately when the
+  ring is full or empty. The admission queues use these: a blocking `pop` on an
+  empty queue, or `push` on a full one, would stall the admission path.
+- Slots are `Option<T>`. `pop` takes the value out and leaves `None`, so the buffer
+  no longer uses `transmute_copy` and is sound for non-`Copy` types such as
+  `Arc<Cluster>`. `T: Default` is no longer required.
 
-`tests/ringb.rs` covers a simple push/pop and SPSC, SPMC, MPSC, and MPMC runs at full
-speed (no barriers). Each producer writes distinct items, every item is consumed
-exactly once, and the test asserts the consumed set is complete. Every push/pop is
-timed; summary `min` / `p5` / `median` / `p95` / `max` stats always print, and the
-individual per-iteration timings print under the `print-timings` feature.
+The admission controller now uses `RingBStream` for both per-group cluster queues,
+replacing the previous `ArrayQueue`s. A full ring drops the new entry, matching the
+old bounded-queue behaviour; the empty-queue scan still finds free capacity.
+
+`tests/ringb.rs` covers push/pop, a non-`Copy` `String` round trip, `try_pop` on an
+empty ring, `try_push` at capacity, and SPSC, SPMC, MPSC, and MPMC runs at full speed
+(no barriers). Each producer writes distinct items, every item is consumed exactly
+once, and the test asserts the consumed set is complete. Every push/pop is timed;
+summary `min` / `p5` / `median` / `p95` / `max` stats always print, and the individual
+per-iteration timings print under the `print-timings` feature.
 
 ---
 
