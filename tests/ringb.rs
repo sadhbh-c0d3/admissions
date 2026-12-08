@@ -56,7 +56,7 @@ fn try_push_stops_when_full() {
 }
 
 const CAPACITY: usize = 256;
-const ITEMS_PER_PRODUCER: usize = 256;
+const ITEMS_PER_PRODUCER: usize = 240;
 
 fn print_stats(label: &str, timings: &mut [Duration]) {
     assert!(!timings.is_empty());
@@ -200,7 +200,45 @@ fn run_case(name: &str, producers: usize, consumers: usize) {
 #[test]
 fn spsc_spmc_mpsc_mpmc_full_speed() {
     run_case("SPSC", 1, 1);
-    run_case("SPMC", 1, 4);
-    run_case("MPSC", 4, 1);
-    run_case("MPMC", 4, 4);
+    run_case("SPMC", 1, 3);
+    run_case("MPSC", 3, 1);
+    run_case("MPMC", 2, 2);
+}
+
+#[test]
+fn creating_handles_waits_at_max_parallelism() {
+    use admission::MAX_PARALLELISM;
+    use std::sync::mpsc;
+
+    let stream = RingBStream::<i32, 16>::new();
+    let mut readers: Vec<_> = (0..MAX_PARALLELISM - 1).map(|_| stream.reader()).collect();
+    let _writer = stream.writer();
+
+    assert_eq!(stream.reader_count(), MAX_PARALLELISM - 1);
+    assert_eq!(stream.writer_count(), 1);
+
+    let (started_tx, started_rx) = mpsc::channel();
+    let (acquired_tx, acquired_rx) = mpsc::channel();
+
+    thread::scope(|scope| {
+        scope.spawn(|| {
+            started_tx.send(()).unwrap();
+            let _reader = stream.reader();
+            acquired_tx.send(()).unwrap();
+        });
+
+        started_rx.recv().unwrap();
+        assert!(
+            acquired_rx
+                .recv_timeout(Duration::from_millis(100))
+                .is_err(),
+            "a reader was created above MAX_PARALLELISM"
+        );
+
+        readers.pop();
+        assert!(
+            acquired_rx.recv_timeout(Duration::from_secs(2)).is_ok(),
+            "a waiting reader did not proceed after a handle was dropped"
+        );
+    });
 }

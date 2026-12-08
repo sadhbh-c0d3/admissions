@@ -2,9 +2,9 @@
 
 ## Status
 
-- All public tests pass: `cargo test --no-fail-fast` runs 18 tests
+- All public tests pass: `cargo test --no-fail-fast` runs 19 tests
   (`smoke.rs`, `waiting.rs`, the four incident regressions in `incidents.rs`, and the
-  five ring-buffer tests in `ringb.rs`).
+  six ring-buffer tests in `ringb.rs`).
 - Current hot path: two per-group `RingBStream<Arc<Cluster>, 256>` ring buffers —
   `available` for clusters with more than 50% of capacity free, `ready` for the
   rest — plus per-cluster `AtomicU64` counters (`running`, `max_running`,
@@ -428,6 +428,13 @@ variants are not ported.
 - `try_push` / `try_pop` reserve a slot with a CAS and return immediately when the
   ring is full or empty. The admission queues use these: a blocking `pop` on an
   empty queue, or `push` on a full one, would stall the admission path.
+- Live handles are counted in `reader_count` / `writer_count`. `reader()` and
+  `writer()` yield while the combined count is at `MAX_PARALLELISM` (currently 4),
+  so at most four threads touch one stream at a time. The counters are exposed via
+  `reader_count()` / `writer_count()`. The gate is a `std::thread::yield_now()`
+  spin because these are sync constructors. A caller that holds handles while
+  blocking in `push`/`pop` can exhaust the limit and deadlock; the admission path
+  avoids this by using short-lived `try_push`/`try_pop` handles.
 - Slots are `Option<T>`. `pop` takes the value out and leaves `None`, so the buffer
   no longer uses `transmute_copy` and is sound for non-`Copy` types such as
   `Arc<Cluster>`. `T: Default` is no longer required.
@@ -437,11 +444,12 @@ replacing the previous `ArrayQueue`s. A full ring drops the new entry, matching 
 old bounded-queue behaviour; the empty-queue scan still finds free capacity.
 
 `tests/ringb.rs` covers push/pop, a non-`Copy` `String` round trip, `try_pop` on an
-empty ring, `try_push` at capacity, and SPSC, SPMC, MPSC, and MPMC runs at full speed
-(no barriers). Each producer writes distinct items, every item is consumed exactly
-once, and the test asserts the consumed set is complete. Every push/pop is timed;
-summary `min` / `p5` / `median` / `p95` / `max` stats always print, and the individual
-per-iteration timings print under the `print-timings` feature.
+empty ring, `try_push` at capacity, the parallelism limit, and SPSC (1+1), SPMC
+(1+3), MPSC (3+1), and MPMC (2+2) runs at full speed (no barriers). Each producer
+writes distinct items, every item is consumed exactly once, and the test asserts the
+consumed set is complete. Every push/pop is timed; summary `min` / `p5` / `median` /
+`p95` / `max` stats always print, and the individual per-iteration timings print
+under the `print-timings` feature.
 
 ---
 

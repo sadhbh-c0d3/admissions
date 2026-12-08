@@ -11,7 +11,7 @@
 use std::cell::UnsafeCell;
 use std::collections::HashMap;
 use std::future::Future;
-use std::sync::atomic::{AtomicIsize, AtomicU64, AtomicU8, Ordering};
+use std::sync::atomic::{AtomicIsize, AtomicU64, AtomicU8, AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -433,9 +433,57 @@ impl<const N: usize> RingBReadPos<N> {
     }
 }
 
+/// Maximum number of live reader + writer handles on one stream.
+///
+/// Creating more yields until an existing handle is dropped. This bounds the
+/// number of threads touching a single ring at once; it is not a fairness
+/// guarantee.
+pub const MAX_PARALLELISM: usize = 16;
+
+/// Reserve one slot in `own`, waiting while the combined count is at the limit.
+fn acquire_handle(own: &AtomicUsize, other: &AtomicUsize) {
+    loop {
+        let own_count = own.load(Ordering::Acquire);
+        let other_count = other.load(Ordering::Acquire);
+
+        if own_count.saturating_add(other_count) >= MAX_PARALLELISM {
+            std::thread::yield_now();
+            continue;
+        }
+
+        if own
+            .compare_exchange_weak(
+                own_count,
+                own_count + 1,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            )
+            .is_err()
+        {
+            continue;
+        }
+
+        // The other counter can move between the loads above and our CAS. If
+        // the combined count overshot, undo our reservation and wait.
+        if own
+            .load(Ordering::Acquire)
+            .saturating_add(other.load(Ordering::Acquire))
+            > MAX_PARALLELISM
+        {
+            own.fetch_sub(1, Ordering::AcqRel);
+            std::thread::yield_now();
+            continue;
+        }
+
+        return;
+    }
+}
+
 pub struct RingBStreamData<T, const N: usize> {
     ringb: UnsafeCell<RingB<N>>,
     data: UnsafeCell<[Option<T>; N]>,
+    reader_count: AtomicUsize,
+    writer_count: AtomicUsize,
 }
 
 impl<T, const N: usize> RingBStreamData<T, N> {
@@ -443,7 +491,27 @@ impl<T, const N: usize> RingBStreamData<T, N> {
         Self {
             ringb: UnsafeCell::new(RingB::new()),
             data: UnsafeCell::new(std::array::from_fn(|_| None)),
+            reader_count: AtomicUsize::new(0),
+            writer_count: AtomicUsize::new(0),
         }
+    }
+
+    /// Reserve a reader slot, waiting while `MAX_PARALLELISM` handles are alive.
+    fn acquire_reader(&self) {
+        acquire_handle(&self.reader_count, &self.writer_count);
+    }
+
+    /// Reserve a writer slot, waiting while `MAX_PARALLELISM` handles are alive.
+    fn acquire_writer(&self) {
+        acquire_handle(&self.writer_count, &self.reader_count);
+    }
+
+    fn release_reader(&self) {
+        self.reader_count.fetch_sub(1, Ordering::AcqRel);
+    }
+
+    fn release_writer(&self) {
+        self.writer_count.fetch_sub(1, Ordering::AcqRel);
     }
 
     pub unsafe fn get_ringb(&self) -> *mut RingB<N> {
@@ -501,10 +569,21 @@ impl<T, const N: usize> RingBStream<T, N> {
     pub fn writer<'a>(&'a self) -> RingBStreamWriter<'a, T, N> {
         RingBStreamWriter::new(&self.data)
     }
+
+    /// Number of reader handles currently alive on this stream.
+    pub fn reader_count(&self) -> usize {
+        self.data.reader_count.load(Ordering::Relaxed)
+    }
+
+    /// Number of writer handles currently alive on this stream.
+    pub fn writer_count(&self) -> usize {
+        self.data.writer_count.load(Ordering::Relaxed)
+    }
 }
 
 impl<'a, T, const N: usize> RingBStreamReader<'a, T, N> {
     fn new(data: &'a RingBStreamData<T, N>) -> Self {
+        data.acquire_reader();
         unsafe {
             Self {
                 ringb_read_pos: RingBReadPos::new(data.get_ringb()),
@@ -541,8 +620,15 @@ impl<'a, T, const N: usize> RingBStreamReader<'a, T, N> {
     }
 }
 
+impl<T, const N: usize> Drop for RingBStreamReader<'_, T, N> {
+    fn drop(&mut self) {
+        self.data.release_reader();
+    }
+}
+
 impl<'a, T, const N: usize> RingBStreamWriter<'a, T, N> {
     fn new(data: &'a RingBStreamData<T, N>) -> Self {
+        data.acquire_writer();
         unsafe {
             Self {
                 ringb_write_pos: RingBWritePos::new(data.get_ringb()),
@@ -569,6 +655,12 @@ impl<'a, T, const N: usize> RingBStreamWriter<'a, T, N> {
             self.ringb_write_pos.commit_write();
             true
         }
+    }
+}
+
+impl<T, const N: usize> Drop for RingBStreamWriter<'_, T, N> {
+    fn drop(&mut self) {
+        self.data.release_writer();
     }
 }
 
