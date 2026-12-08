@@ -6,31 +6,16 @@ use std::time::{Duration, Instant};
 #[test]
 fn push_then_pop_i32() {
     let stream = RingBStream::<i32, 16>::new();
+    let mut writer = stream.writer();
+    let mut reader = stream.reader();
 
-    stream.push(42);
+    writer.push(42);
 
-    assert_eq!(stream.pop(), 42);
+    assert_eq!(reader.pop(), 42);
 }
 
 const CAPACITY: usize = 256;
 const ITEMS_PER_PRODUCER: usize = 256;
-
-struct SendStream(RingBStream<i32, CAPACITY>);
-
-// SAFETY: each handle is moved into exactly one thread and used only there.
-// Handles share the ring state, but the ring protocol hands each slot to one
-// reader/writer at a time.
-unsafe impl Send for SendStream {}
-
-impl SendStream {
-    fn push(&self, value: i32) {
-        self.0.push(value);
-    }
-
-    fn pop(&self) -> i32 {
-        self.0.pop()
-    }
-}
 
 fn print_stats(label: &str, timings: &mut [Duration]) {
     assert!(!timings.is_empty());
@@ -71,25 +56,24 @@ fn run_case(name: &str, producers: usize, consumers: usize) {
 
     let base = RingBStream::<i32, CAPACITY>::new();
 
-    let producer_handles: Vec<SendStream> = (0..producers)
-        .map(|_| SendStream(base.handle()))
-        .collect();
-    let consumer_handles: Vec<SendStream> = (0..consumers)
-        .map(|_| SendStream(base.handle()))
-        .collect();
+    let producer_streams: Vec<RingBStream<i32, CAPACITY>> =
+        (0..producers).map(|_| base.clone()).collect();
+    let consumer_streams: Vec<RingBStream<i32, CAPACITY>> =
+        (0..consumers).map(|_| base.clone()).collect();
 
-    let producer_threads: Vec<_> = producer_handles
+    let producer_threads: Vec<_> = producer_streams
         .into_iter()
         .enumerate()
         .map(|(pid, stream)| {
             thread::spawn(move || {
+                let mut writer = stream.writer();
                 let mut timings = Vec::with_capacity(ITEMS_PER_PRODUCER);
 
                 for offset in 0..ITEMS_PER_PRODUCER {
                     let item = (pid * ITEMS_PER_PRODUCER + offset) as i32;
 
                     let start = Instant::now();
-                    stream.push(item);
+                    writer.push(item);
                     timings.push(start.elapsed());
                 }
 
@@ -98,16 +82,17 @@ fn run_case(name: &str, producers: usize, consumers: usize) {
         })
         .collect();
 
-    let consumer_threads: Vec<_> = consumer_handles
+    let consumer_threads: Vec<_> = consumer_streams
         .into_iter()
         .map(|stream| {
             thread::spawn(move || {
+                let mut reader = stream.reader();
                 let mut items = Vec::with_capacity(share);
                 let mut timings = Vec::with_capacity(share);
 
                 for _ in 0..share {
                     let start = Instant::now();
-                    items.push(stream.pop());
+                    items.push(reader.pop());
                     timings.push(start.elapsed());
                 }
 

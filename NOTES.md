@@ -2,8 +2,9 @@
 
 ## Status
 
-- All public tests pass: `cargo test --no-fail-fast` runs 13 tests
-  (`smoke.rs`, `waiting.rs`, and the four incident regressions in `incidents.rs`).
+- All public tests pass: `cargo test --no-fail-fast` runs 15 tests
+  (`smoke.rs`, `waiting.rs`, the four incident regressions in `incidents.rs`, and the
+  two ring-buffer tests in `ringb.rs`).
 - Current hot path: two per-group `ArrayQueue<Arc<Cluster>>` lists — `available`
   for clusters with more than 50% of capacity free, `ready` for the rest — plus
   per-cluster `AtomicU64` counters (`running`, `max_running`, `admissions`).
@@ -396,6 +397,38 @@ A proper design keeps per-cluster state keyed by `(group, name)` across configs,
 resolves the current group at release time (or stores a stable per-cluster handle),
 applies new limits while preserving `running`, and drains removed clusters before
 dropping their state.
+
+---
+
+## RingB ring buffer
+
+`RingB` is a Rust port of the synchronous parts of `ntringb.h`; the poll/async
+variants are not ported.
+
+- `RingB<N>` holds four `AtomicIsize` sequence numbers (`next_write_pos`,
+  `last_write_pos`, `next_read_pos`, `last_read_pos`) in a `repr(C)` struct that is
+  cache-line aligned on supported targets.
+- `RingBWritePos` / `RingBReadPos` are per-thread cursors: a raw pointer to the
+  shared `RingB` plus a `current_*_pos`. Positions start at `-1`, and the slot is
+  `current_pos & (N - 1)`, so `N` must be a power of two.
+- A producer reserves with `next_write_pos.fetch_add(1, Release)`, waits until
+  `last_read_pos` leaves it at least one slot, writes the value, then advances
+  `last_write_pos` with a `Release` CAS. The consumer side is symmetric via
+  `next_read_pos` and `last_read_pos`. The atomic orderings are unchanged from
+  the C version.
+- `RingBStream<T, N>` owns the shared `Arc<RingBStreamData<T, N>>` (the ring plus a
+  `[T; N]` slot array). `reader()` and `writer()` create thread-local handles.
+  `push` and `pop` take `&mut self` because each handle owns its single cursor.
+  `RingBStream` is `Clone + Send`; the reader/writer handles are deliberately
+  neither `Send` nor `Sync`, so they are created and used on one thread.
+- `pop` uses `mem::transmute_copy`, which is only sound for `Copy` values even
+  though the bound is `T: Default`. That is a known latent soundness issue.
+
+`tests/ringb.rs` covers a simple push/pop and SPSC, SPMC, MPSC, and MPMC runs at full
+speed (no barriers). Each producer writes distinct items, every item is consumed
+exactly once, and the test asserts the consumed set is complete. Every push/pop is
+timed; summary `min` / `p5` / `median` / `p95` / `max` stats always print, and the
+individual per-iteration timings print under the `print-timings` feature.
 
 ---
 

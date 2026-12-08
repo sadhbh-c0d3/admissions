@@ -12,7 +12,7 @@ use std::cell::UnsafeCell;
 use std::collections::HashMap;
 use std::future::Future;
 use std::mem;
-use std::sync::atomic::{AtomicI64, AtomicIsize, AtomicU64, AtomicU8, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicIsize, AtomicU64, AtomicU8, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -405,55 +405,84 @@ impl<T, const N: usize> RingBStreamData<T, N> {
 }
 
 pub struct RingBStream<T, const N: usize> {
-    ringb_write_pos: UnsafeCell<RingBWritePos<N>>,
-    ringb_read_pos: UnsafeCell<RingBReadPos<N>>,
     data: Arc<RingBStreamData<T, N>>,
 }
 
+pub struct RingBStreamReader<'a, T, const N: usize> {
+    ringb_read_pos: RingBReadPos<N>,
+    data: &'a RingBStreamData<T, N>,
+}
+
+pub struct RingBStreamWriter<'a, T, const N: usize> {
+    ringb_write_pos: RingBWritePos<N>,
+    data: &'a RingBStreamData<T, N>,
+}
+
+impl<T, const N: usize> Clone for RingBStream<T, N> {
+    fn clone(&self) -> Self {
+        Self {
+            data: Arc::clone(&self.data),
+        }
+    }
+}
+
+// SAFETY: `RingBStream` only shares the ring state. Reader and writer handles
+// are created and used on one thread, so they are intentionally not `Send`.
+unsafe impl<T: Send, const N: usize> Send for RingBStream<T, N> {}
+
 impl<T: Default, const N: usize> RingBStream<T, N> {
     pub fn new() -> Self {
-        unsafe {
-            let data = Arc::new(RingBStreamData::new());
-            Self {
-                ringb_write_pos: UnsafeCell::new(RingBWritePos::new(data.get_ringb())),
-                ringb_read_pos: UnsafeCell::new(RingBReadPos::new(data.get_ringb())),
-                data,
-            }
-        }
-    }
-
-    pub fn pop(&self) -> T {
-        unsafe  {
-            let read_pos = self.ringb_read_pos.get();
-            let pos = (*read_pos).begin_read();
-            let item = mem::transmute_copy(self.data.get_at(pos));
-            (*read_pos).commit_read();
-            item
-        }
-    }
-    
-    pub fn push(&self, value: T) {
-        unsafe  {
-            let write_pos = self.ringb_write_pos.get();
-            let pos = (*write_pos).begin_write();
-            *self.data.get_at(pos) = value;
-            (*write_pos).commit_write();
+        Self {
+            data: Arc::new(RingBStreamData::new()),
         }
     }
 }
 
 impl<T, const N: usize> RingBStream<T, N> {
-    /// Create another stream position over the same ring-buffer.
-    ///
-    /// Each handle has its own read and write position, so separate threads can
-    /// use separate handles for SPSC, SPMC, MPSC or MPMC, as in the C API.
-    pub fn handle(&self) -> Self {
+    pub fn reader<'a>(&'a self) -> RingBStreamReader<'a, T, N> {
+        RingBStreamReader::new(&self.data)
+    }
+
+    pub fn writer<'a>(&'a self) -> RingBStreamWriter<'a, T, N> {
+        RingBStreamWriter::new(&self.data)
+    }
+}
+
+impl<'a, T, const N: usize> RingBStreamReader<'a, T, N> {
+    fn new(data: &'a RingBStreamData<T, N>) -> Self {
         unsafe {
             Self {
-                ringb_write_pos: UnsafeCell::new(RingBWritePos::new(self.data.get_ringb())),
-                ringb_read_pos: UnsafeCell::new(RingBReadPos::new(self.data.get_ringb())),
-                data: Arc::clone(&self.data),
+                ringb_read_pos: RingBReadPos::new(data.get_ringb()),
+                data,
             }
+        }
+    }
+
+    pub fn pop(&mut self) -> T {
+        unsafe {
+            let pos = self.ringb_read_pos.begin_read();
+            let item = mem::transmute_copy(self.data.get_at(pos));
+            self.ringb_read_pos.commit_read();
+            item
+        }
+    }
+}
+
+impl<'a, T, const N: usize> RingBStreamWriter<'a, T, N> {
+    fn new(data: &'a RingBStreamData<T, N>) -> Self {
+        unsafe {
+            Self {
+                ringb_write_pos: RingBWritePos::new(data.get_ringb()),
+                data,
+            }
+        }
+    }
+
+    pub fn push(&mut self, value: T) {
+        unsafe {
+            let pos = self.ringb_write_pos.begin_write();
+            *self.data.get_at(pos) = value;
+            self.ringb_write_pos.commit_write();
         }
     }
 }
