@@ -8,9 +8,11 @@
 //!
 //! See README.md for the tasks.
 
+use std::cell::UnsafeCell;
 use std::collections::HashMap;
 use std::future::Future;
-use std::sync::atomic::{AtomicI64, AtomicU64, AtomicU8, Ordering};
+use std::mem;
+use std::sync::atomic::{AtomicI64, AtomicIsize, AtomicU64, AtomicU8, AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -245,59 +247,64 @@ pub mod prof {
     }
 }
 
-pub struct RingB<const N: i64> {
-    next_write_pos: AtomicI64,
-    last_write_pos: AtomicI64,
-    next_read_pos: AtomicI64,
-    last_read_pos: AtomicI64,
+pub struct RingB<const N: usize> {
+    next_write_pos: AtomicIsize,
+    last_write_pos: AtomicIsize,
+    next_read_pos: AtomicIsize,
+    last_read_pos: AtomicIsize,
 }
 
-impl<const N: i64> RingB<N> {
+impl<const N: usize> RingB<N> {
     pub fn new() -> Self {
         Self {
-            next_write_pos: AtomicI64::new(-1),
-            last_write_pos: AtomicI64::new(-1),
-            next_read_pos: AtomicI64::new(-1),
-            last_read_pos: AtomicI64::new(-1),
+            next_write_pos: AtomicIsize::new(-1),
+            last_write_pos: AtomicIsize::new(-1),
+            next_read_pos: AtomicIsize::new(-1),
+            last_read_pos: AtomicIsize::new(-1),
         }
     }
 }
 
-pub struct RingBWritePos<const N: i64> {
-    ringb: Arc<RingB<N>>,
-    current_write_pos: i64,
+pub struct RingBWritePos<const N: usize> {
+    ringb: *mut RingB<N>,
+    current_write_pos: isize,
 }
 
-impl<const N: i64> RingBWritePos<N> {
-    pub fn new(ringb: Arc<RingB<N>>) -> Self {
+impl<const N: usize> RingBWritePos<N> {
+    pub unsafe fn new(ringb: *mut RingB<N>) -> Self {
         Self {
             ringb,
             current_write_pos: -1,
         }
     }
 
-    pub fn available_write(&self) -> i64 {
-        N + self.ringb.last_read_pos.load(Ordering::Acquire) - self.current_write_pos + 1
+    pub unsafe fn available_write(&self) -> isize {
+        usize::cast_signed(N).unchecked_add(
+            (*self.ringb)
+                .last_read_pos
+                .load(Ordering::Acquire)
+                .unchecked_sub(self.current_write_pos)
+                .unchecked_add(1),
+        )
     }
 
-    pub fn begin_write(&mut self) -> i64 {
-        self.current_write_pos = 1 + self.ringb.next_write_pos.fetch_add(1, Ordering::Release);
-
+    pub unsafe fn begin_write(&mut self) -> isize {
+        self.current_write_pos = (*self.ringb)
+            .next_write_pos
+            .fetch_add(1, Ordering::Release)
+            .unchecked_add(1);
         while self.available_write() < 0 {}
-
-        let buffer_pos = self.current_write_pos & (N - 1);
+        let buffer_pos = self.current_write_pos & usize::cast_signed(N).unchecked_sub(1);
         buffer_pos
     }
 
-    pub fn commit_write(&mut self) {
-        let last_write_pos = self.current_write_pos - 1;
-
-        while self
-            .ringb
+    pub unsafe fn commit_write(&mut self) {
+        let last_write_pos = self.current_write_pos.unchecked_sub(1);
+        while (*self.ringb)
             .last_write_pos
             .compare_exchange(
                 last_write_pos,
-                last_write_pos + 1,
+                last_write_pos.unchecked_add(1),
                 Ordering::Release,
                 Ordering::Acquire,
             )
@@ -306,37 +313,39 @@ impl<const N: i64> RingBWritePos<N> {
     }
 }
 
-pub struct RingBReadPos<const N: i64> {
-    ringb: Arc<RingB<N>>,
-    current_read_pos: i64,
+pub struct RingBReadPos<const N: usize> {
+    ringb: *mut RingB<N>,
+    current_read_pos: isize,
 }
 
-impl<const N: i64> RingBReadPos<N> {
-    pub fn new(ringb: Arc<RingB<N>>) -> Self {
+impl<const N: usize> RingBReadPos<N> {
+    pub fn new(ringb: *mut RingB<N>) -> Self {
         Self {
             ringb,
             current_read_pos: -1,
         }
     }
 
-    pub fn available_read(&self) -> i64 {
-        self.ringb.last_write_pos.load(Ordering::Acquire) - self.current_read_pos + 1
+    pub unsafe fn available_read(&self) -> isize {
+        (*self.ringb)
+            .last_write_pos
+            .load(Ordering::Acquire)
+            .unchecked_sub(self.current_read_pos.unchecked_add(1))
     }
 
-    pub fn begin_read(&mut self) -> i64 {
-        self.current_read_pos = 1 + self.ringb.next_read_pos.fetch_add(1, Ordering::Release);
-
+    pub unsafe fn begin_read(&mut self) -> isize {
+        self.current_read_pos = (*self.ringb)
+            .next_read_pos
+            .fetch_add(1, Ordering::Release)
+            .unchecked_add(1);
         while self.available_read() < 0 {}
-
-        let buffer_pos = self.current_read_pos & (N - 1);
+        let buffer_pos = self.current_read_pos & usize::cast_signed(N).unchecked_sub(1);
         buffer_pos
     }
 
-    pub fn commit_read(&mut self) {
+    pub unsafe fn commit_read(&mut self) {
         let last_read_pos = self.current_read_pos - 1;
-
-        while self
-            .ringb
+        while (*self.ringb)
             .last_read_pos
             .compare_exchange(
                 last_read_pos,
@@ -346,6 +355,73 @@ impl<const N: i64> RingBReadPos<N> {
             )
             .is_err()
         {}
+    }
+}
+
+pub struct RingBStreamData<T, const N: usize> {
+    ringb: UnsafeCell<RingB<N>>,
+    data: UnsafeCell<[T; N]>,
+}
+
+impl<T, const N: usize> RingBStreamData<T, N> {
+    pub unsafe fn get_ringb(&self) -> *mut RingB<N> {
+        self.ringb.get()
+    }
+
+    pub unsafe fn get_at(&self, index: isize) -> &mut T {
+        let ptr = self.data.get();
+        &mut (*ptr)[isize::cast_unsigned(index)]
+    }
+}
+
+pub struct RingBInputStream<T, const N: usize> {
+    ringb_read_pos: UnsafeCell<RingBReadPos<N>>,
+    data: Arc<RingBStreamData<T, N>>,
+}
+
+impl<T, const N: usize> RingBInputStream<T, N> {
+    pub fn new(data: Arc<RingBStreamData<T, N>>) -> Self {
+        unsafe {
+            Self {
+                ringb_read_pos: UnsafeCell::new(RingBReadPos::new(data.get_ringb())),
+                data,
+            }
+        }
+    }
+
+    pub fn pop(&self) -> T {
+        unsafe  {
+            let read_pos = self.ringb_read_pos.get();
+            let pos = (*read_pos).begin_read();
+            let item = mem::transmute_copy(self.data.get_at(pos));
+            (*read_pos).commit_read();
+            item
+        }
+    }
+}
+
+pub struct RingBOutputStream<T, const N: usize> {
+    ringb_write_pos: UnsafeCell<RingBWritePos<N>>,
+    data: Arc<RingBStreamData<T, N>>,
+}
+
+impl<T, const N: usize> RingBOutputStream<T, N> {
+    pub fn new(data: Arc<RingBStreamData<T, N>>) -> Self {
+        unsafe {
+            Self {
+                ringb_write_pos: UnsafeCell::new(RingBWritePos::new(data.get_ringb())),
+                data,
+            }
+        }
+    }
+    
+    pub fn push(&self, value: T) {
+        unsafe  {
+            let write_pos = self.ringb_write_pos.get();
+            let pos = (*write_pos).begin_write();
+            *self.data.get_at(pos) = value;
+            (*write_pos).commit_write();
+        }
     }
 }
 
