@@ -8,6 +8,7 @@
 //!
 //! See README.md for the tasks.
 
+use std::cmp::max;
 use std::collections::HashMap;
 use std::future::Future;
 use std::sync::atomic::{AtomicU64, AtomicU8, Ordering};
@@ -18,6 +19,232 @@ use arc_swap::ArcSwap;
 use crossbeam::queue::{ArrayQueue, SegQueue};
 use tokio::sync::Notify;
 use tokio::time::{sleep_until, Instant};
+
+#[cfg(feature = "profile")]
+macro_rules! timed {
+    ($counter:ident, $body:block) => {{
+        let __start = std::time::Instant::now();
+        let __result = $body;
+        crate::prof::record(crate::prof::$counter, __start.elapsed().as_nanos() as u64);
+        __result
+    }};
+}
+
+#[cfg(not(feature = "profile"))]
+macro_rules! timed {
+    ($counter:ident, $body:block) => {
+        $body
+    };
+}
+
+#[cfg(feature = "profile")]
+macro_rules! count {
+    ($counter:ident) => {
+        crate::prof::inc(crate::prof::$counter);
+    };
+}
+
+#[cfg(not(feature = "profile"))]
+macro_rules! count {
+    ($counter:ident) => {};
+}
+
+/// Counters used by `cargo run --release --features profile --example profile`.
+///
+/// Each thread accumulates into a thread-local array and flushes it into the
+/// global counters when the thread exits. This avoids a contended atomic RMW on
+/// every measurement, which otherwise costs more than the code being measured.
+/// `print` also flushes the calling thread, so it only sees threads that have
+/// already exited; drop worker threads/runtimes before printing.
+///
+/// The `timed!` and `count!` macros compile to no-ops unless the `profile`
+/// feature is enabled, so these stay at zero in normal builds and there is no
+/// `Instant::now()` on the hot path.
+pub mod prof {
+    use std::cell::RefCell;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    macro_rules! define_counters {
+        ($($name:ident),* $(,)?) => {
+            define_counters!(@index 0; $($name),*);
+        };
+        (@index $index:expr; $name:ident $(, $rest:ident)*) => {
+            pub const $name: usize = $index;
+            define_counters!(@index $index + 1; $($rest),*);
+        };
+        (@index $index:expr;) => {
+            pub const COUNT: usize = $index;
+        };
+    }
+
+    define_counters!(
+        ACQUIRES,
+        RELEASES,
+        LOOKUP_NS,
+        QUEUE_POP_NS,
+        SCAN_NS,
+        ADMIT_NS,
+        ENQUEUE_NS,
+        RELEASE_NS,
+        NOTIFY_NS,
+        NOTIFY_POP_NS,
+        NOTIFY_SIGNAL_NS,
+        NOTIFY_CALLS,
+        NOTIFY_SIGNALS,
+        WAITER_STARTS,
+        WAITER_RETRIES,
+        WAIT_PUSH_NS,
+        WAIT_REGISTER_NS,
+        WAIT_RETRY_NS,
+        WAIT_SELECT_NS,
+        WAIT_WAKEUPS,
+        TIMEOUTS,
+    );
+
+    static GLOBALS: [AtomicU64; COUNT] = [const { AtomicU64::new(0) }; COUNT];
+
+    struct Local(RefCell<[u64; COUNT]>);
+
+    impl Drop for Local {
+        fn drop(&mut self) {
+            let values = self.0.get_mut();
+            for (index, &value) in values.iter().enumerate() {
+                if value != 0 {
+                    GLOBALS[index].fetch_add(value, Ordering::Relaxed);
+                }
+            }
+        }
+    }
+
+    thread_local! {
+        static LOCAL: Local = const { Local(RefCell::new([0; COUNT])) };
+    }
+
+    #[inline]
+    pub fn record(counter: usize, ns: u64) {
+        LOCAL.with(|local| {
+            let mut values = local.0.borrow_mut();
+            values[counter] = values[counter].wrapping_add(ns);
+        });
+    }
+
+    #[inline]
+    pub fn inc(counter: usize) {
+        record(counter, 1);
+    }
+
+    fn load(counter: usize) -> u64 {
+        GLOBALS[counter].load(Ordering::Relaxed)
+    }
+
+    fn flush_current_thread() {
+        LOCAL.with(|local| {
+            let mut values = local.0.borrow_mut();
+            for (index, value) in values.iter_mut().enumerate() {
+                if *value != 0 {
+                    GLOBALS[index].fetch_add(*value, Ordering::Relaxed);
+                    *value = 0;
+                }
+            }
+        });
+    }
+
+    pub fn enabled() -> bool {
+        cfg!(feature = "profile")
+    }
+
+    pub fn reset() {
+        for counter in &GLOBALS {
+            counter.store(0, Ordering::Relaxed);
+        }
+        LOCAL.with(|local| *local.0.borrow_mut() = [0; COUNT]);
+    }
+
+    fn ms(ns: u64) -> f64 {
+        ns as f64 / 1_000_000.0
+    }
+
+    fn per_op(ns: u64, ops: u64) -> f64 {
+        if ops == 0 {
+            0.0
+        } else {
+            ns as f64 / ops as f64
+        }
+    }
+
+    pub fn print(label: &str) {
+        if !enabled() {
+            println!("{label}: profiling disabled (run with --features profile)");
+            return;
+        }
+
+        flush_current_thread();
+
+        let acquires = load(ACQUIRES);
+        let notifies = load(NOTIFY_CALLS);
+        let starts = load(WAITER_STARTS);
+        let retries = load(WAITER_RETRIES);
+
+        println!("\n=== {label} ===");
+        println!(
+            "acquires: {acquires}  releases: {}  (profiling build: timings are inflated)",
+            load(RELEASES)
+        );
+
+        for (name, counter) in [
+            ("lookup", LOOKUP_NS),
+            ("queue pop", QUEUE_POP_NS),
+            ("scan fallback", SCAN_NS),
+            ("atomic admit", ADMIT_NS),
+            ("enqueue", ENQUEUE_NS),
+            ("atomic release", RELEASE_NS),
+        ] {
+            let ns = load(counter);
+            println!(
+                "  {name:<14} {:>9.1} ms  {:>7.1} ns/acquire",
+                ms(ns),
+                per_op(ns, acquires),
+            );
+        }
+
+        println!("notify: {notifies} calls, {} signals", load(NOTIFY_SIGNALS));
+        for (name, counter) in [
+            ("notify total", NOTIFY_NS),
+            ("  queue pop", NOTIFY_POP_NS),
+            ("  signal", NOTIFY_SIGNAL_NS),
+        ] {
+            let ns = load(counter);
+            println!(
+                "  {name:<14} {:>9.1} ms  {:>7.1} ns/call",
+                ms(ns),
+                per_op(ns, notifies),
+            );
+        }
+
+        println!(
+            "waiters: {starts} starts, {} retries, {} wakeups, {} timeouts",
+            load(WAITER_RETRIES),
+            load(WAIT_WAKEUPS),
+            load(TIMEOUTS),
+        );
+        for (name, counter, ops) in [
+            ("register", WAIT_REGISTER_NS, starts),
+            ("queue push", WAIT_PUSH_NS, retries),
+            ("recheck", WAIT_RETRY_NS, retries),
+        ] {
+            let ns = load(counter);
+            println!(
+                "  {name:<14} {:>9.1} ms  {:>7.1} ns/op",
+                ms(ns),
+                per_op(ns, ops),
+            );
+        }
+        println!(
+            "  select wait     {:>9.1} ms  (wall time blocked)",
+            ms(load(WAIT_SELECT_NS)),
+        );
+    }
+}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ClusterConfig {
@@ -96,10 +323,12 @@ impl Cluster {
     /// Returns the running count *after* the increment, which the caller uses
     /// to decide whether the cluster still needs to stay in the available
     /// queue.
-    fn try_admit(&self) -> Option<u64> {
-        self.running
+    fn try_admit(&self) -> Option<(u64, u64)> {
+        let max_running = self.max_running.load(Ordering::Relaxed);
+        let previous = self
+            .running
             .fetch_update(Ordering::SeqCst, Ordering::Relaxed, |current| {
-                if current < self.max_running.load(Ordering::Relaxed) {
+                if current < max_running {
                     Some(current + 1)
                 } else {
                     None
@@ -108,8 +337,9 @@ impl Cluster {
             .ok()
             .map(|previous| {
                 self.admissions.fetch_add(1, Ordering::Relaxed);
-                previous + 1
-            })
+                previous
+            })?;
+        Some((previous + 1, max_running))
     }
 
     /// Give a slot back.
@@ -182,7 +412,14 @@ impl ClusterGroupAwaiter {
     }
 
     fn notify_one(&self) {
-        while let Some(waiter) = self.queue.pop() {
+        count!(NOTIFY_CALLS);
+        timed!(NOTIFY_NS, {
+            self.notify_one_inner();
+        });
+    }
+
+    fn notify_one_inner(&self) {
+        while let Some(waiter) = timed!(NOTIFY_POP_NS, { self.queue.pop() }) {
             if waiter
                 .state
                 .compare_exchange(
@@ -193,7 +430,10 @@ impl ClusterGroupAwaiter {
                 )
                 .is_ok()
             {
-                waiter.notify.notify_one();
+                timed!(NOTIFY_SIGNAL_NS, {
+                    waiter.notify.notify_one();
+                });
+                count!(NOTIFY_SIGNALS);
                 return;
             }
         }
@@ -276,7 +516,7 @@ impl ClusterGroup {
         };
 
         for cluster in group.clusters.values() {
-            group.enqueue_by_capacity(cluster, cluster.running());
+            group.enqueue_by_capacity(cluster, cluster.running(), cluster.max_running());
         }
 
         group
@@ -284,8 +524,7 @@ impl ClusterGroup {
 
     /// Condition 1: high-capacity clusters go to `available`, the rest to
     /// `ready`. A full cluster is not queued at all.
-    fn enqueue_by_capacity(&self, cluster: &Arc<Cluster>, running: u64) {
-        let max_running = cluster.max_running();
+    fn enqueue_by_capacity(&self, cluster: &Arc<Cluster>, running: u64, max_running: u64) {
         let capacity = max_running.saturating_sub(running);
         if capacity == 0 {
             return;
@@ -299,14 +538,16 @@ impl ClusterGroup {
     }
 
     fn try_admit(&self, cluster: &Arc<Cluster>) -> Option<String> {
-        let running_after = cluster.try_admit()?;
-        self.enqueue_by_capacity(cluster, running_after);
+        let (running_after, max_running) = timed!(ADMIT_NS, { cluster.try_admit() })?;
+        timed!(ENQUEUE_NS, {
+            self.enqueue_by_capacity(cluster, running_after, max_running);
+        });
         Some(cluster.name.clone())
     }
 
     fn try_acquire(&self) -> Result<(Arc<Cluster>, String), AcquireError> {
         loop {
-            if let Some(cluster) = self.available.pop() {
+            if let Some(cluster) = timed!(QUEUE_POP_NS, { self.available.pop() }) {
                 if let Some(name) = self.try_admit(&cluster) {
                     return Ok((cluster, name));
                 }
@@ -318,7 +559,7 @@ impl ClusterGroup {
 
             // `available` is empty: rotate through `ready`, reclassifying each
             // cluster after the admission.
-            while let Some(cluster) = self.ready.pop() {
+            while let Some(cluster) = timed!(QUEUE_POP_NS, { self.ready.pop() }) {
                 if let Some(name) = self.try_admit(&cluster) {
                     return Ok((cluster, name));
                 }
@@ -328,22 +569,34 @@ impl ClusterGroup {
             // it is also briefly true while another thread has popped the only
             // entry and is about to put it back. Scan the clusters so we don't
             // report `Busy` while capacity is actually free.
-            for cluster in self.clusters.values() {
-                if let Some(name) = self.try_admit(cluster) {
-                    return Ok((Arc::clone(cluster), name));
-                }
+            if let Some((cluster, name)) = timed!(SCAN_NS, { self.try_scan() }) {
+                return Ok((cluster, name));
             }
 
             return Err(AcquireError::Busy);
         }
     }
 
+    fn try_scan(&self) -> Option<(Arc<Cluster>, String)> {
+        for cluster in self.clusters.values() {
+            if let Some(name) = self.try_admit(cluster) {
+                return Some((Arc::clone(cluster), name));
+            }
+        }
+        None
+    }
+
     fn release(&self, cluster: &Arc<Cluster>, awaiter: &ClusterGroupAwaiter) {
-        if let Some(running_before) = cluster.try_release() {
+        count!(RELEASES);
+        let released = timed!(RELEASE_NS, { cluster.try_release() });
+        if let Some(running_before) = released {
             // Only the release that takes the cluster from full to not-full
             // has to re-queue it; otherwise it is already in one of the queues.
-            if running_before == cluster.max_running() {
-                self.enqueue_by_capacity(cluster, running_before.saturating_sub(1));
+            let max_running = cluster.max_running();
+            if running_before == max_running {
+                timed!(ENQUEUE_NS, {
+                    self.enqueue_by_capacity(cluster, running_before.saturating_sub(1), max_running);
+                });
             }
             awaiter.notify_one();
         }
@@ -380,25 +633,18 @@ impl ClusterPool {
     /// Admit one query to a cluster of `group` that has free capacity, or fail
     /// fast with `Busy`.
     pub fn try_acquire(self: &Arc<Self>, group: &str) -> Result<Permit, AcquireError> {
-        let Some(result) = self.with_group(group, |cluster_group| {
-            cluster_group.try_acquire().map(|(cluster, name)| {
-                (
-                    cluster,
-                    name,
-                    Arc::clone(&cluster_group.awaiter),
-                    Arc::clone(cluster_group),
-                )
-            })
-        }) else {
+        count!(ACQUIRES);
+        let groups = timed!(LOOKUP_NS, { self.groups.load_full() });
+        let Some(cluster_group) = groups.get(group) else {
             return Err(AcquireError::UnknownGroup);
         };
 
-        let (cluster, name, awaiter, cluster_group) = result?;
+        let (cluster, name) = cluster_group.try_acquire()?;
         Ok(Permit {
             cluster,
             name,
-            awaiter,
-            group: cluster_group,
+            awaiter: Arc::clone(&cluster_group.awaiter),
+            group: Arc::clone(cluster_group),
         })
     }
 
@@ -419,18 +665,25 @@ impl ClusterPool {
             .with_group(group, |cluster_group| Arc::clone(&cluster_group.awaiter))
             .ok_or(AcquireError::UnknownGroup)?;
 
+        count!(WAITER_STARTS);
         let waiter = Arc::new(Waiter::new());
-        let guard = awaiter.begin_waiting(Arc::clone(&waiter));
+        let guard = timed!(WAIT_REGISTER_NS, {
+            awaiter.begin_waiting(Arc::clone(&waiter))
+        });
         let deadline = Instant::now() + wait;
 
         loop {
             // Register before checking capacity. Creating `notified` before the
             // check ensures a release between check and `select!` is retained by
             // Tokio's `Notify` permit.
-            awaiter.queue.push(Arc::clone(&waiter));
+            timed!(WAIT_PUSH_NS, {
+                awaiter.queue.push(Arc::clone(&waiter));
+            });
             let notified = waiter.notify.notified();
 
-            match self.try_acquire(group) {
+            count!(WAITER_RETRIES);
+            let attempt = timed!(WAIT_RETRY_NS, { self.try_acquire(group) });
+            match attempt {
                 Ok(permit) => {
                     guard.complete();
                     return Ok(permit);
@@ -439,11 +692,21 @@ impl ClusterPool {
                 Err(err) => return Err(err),
             }
 
+            #[cfg(feature = "profile")]
+            let wait_start = std::time::Instant::now();
+
             tokio::select! {
                 _ = sleep_until(deadline) => {
+                    count!(TIMEOUTS);
                     return Err(AcquireError::Timeout);
                 }
                 _ = notified => {
+                    #[cfg(feature = "profile")]
+                    crate::prof::record(
+                        crate::prof::WAIT_SELECT_NS,
+                        wait_start.elapsed().as_nanos() as u64,
+                    );
+                    count!(WAIT_WAKEUPS);
                     // A release popped and notified us. Prepare to re-register
                     // if another caller took the slot first.
                     let _ = waiter.state.compare_exchange(
@@ -498,7 +761,7 @@ impl ClusterPool {
                 // was full is not. Re-add it when capacity is raised.
                 let running = cluster.running();
                 if max_running > old_max && running >= old_max && running < max_running {
-                    cluster_group.enqueue_by_capacity(cluster, running);
+                    cluster_group.enqueue_by_capacity(cluster, running, max_running);
                 }
 
                 if max_running > old_max {
@@ -546,7 +809,7 @@ impl ClusterPool {
                 // The engine says there is spare capacity again, but the
                 // cluster was full (and therefore out of both queues).
                 if target < max_running && previous >= max_running {
-                    cluster_group.enqueue_by_capacity(cluster, target);
+                    cluster_group.enqueue_by_capacity(cluster, target, max_running);
                 }
             }
         });

@@ -67,9 +67,10 @@ These are the current two-queue `ArrayQueue` numbers from a local `cargo bench` 
 `tests_results.txt` still contains the earlier single-queue `SegQueue` run
 (16.76 / 9.25 / 5.19). The single-threaded case is well past the 3× target, but `/4`
 and `/16` are not: the queue type barely matters (SegQueue vs ArrayQueue is within
-noise), so the limit is the per-operation atomic accounting, `ArcSwap` lookup, and
-`Arc` cloning rather than queue contention. The earlier scan-based versions reached
-8.13 Melem/s at `/16` (2.9×). Run-to-run variation on the laptop is significant.
+noise), but the pop+push traffic is a large share of the remaining time, along with
+the per-operation atomic accounting, `ArcSwap` lookup, and `Arc` cloning. The earlier
+scan-based versions reached 8.13 Melem/s at `/16` (2.9×). Run-to-run variation on the
+laptop is significant.
 
 ### Experiment history
 
@@ -113,10 +114,10 @@ lock-free version and After.6+ as the meaningful comparison.
   atomics improved the queue results across the board to 16.76 / 9.25 / 5.19. Splitting
   that queue into `available` and `ready` measured 15.20 / 8.77 / 5.16, and switching
   those to fixed-capacity `ArrayQueue`s measured 16.63 / 9.01 / 5.05 — both within
-  noise. The queue is not the ceiling: a raw `SegQueue` pop+push sustains roughly
-  20 Melem/s at 16 threads while the whole acquire+release path does 5, so the cost is
-  the per-cluster `fetch_update`/`fetch_sub` pair plus the `ArcSwap` and `Arc` work.
-  The scan remains the better choice for the 16-thread target on this machine.
+  noise. The queue *implementation* is not the ceiling: under the same shared-queue
+  contention, `ArrayQueue` and `SegQueue` both do ~8 Mops/s of pop+push at 8 threads.
+  But the pop+push *traffic* is about half of the acquire+release path, alongside the
+  per-cluster atomics and the `ArcSwap`/`Arc` work. See “Where the time goes”.
 - **Atomic accounting (After.6) costs a little but is mandatory.** `fetch_update`
   makes cap enforcement linearizable; the guarded decrement prevents underflow.
 - **Moving `admissions` into each group** removed the global `Mutex` from every
@@ -130,22 +131,49 @@ lock-free version and After.6+ as the meaningful comparison.
 
 ### Where the time goes
 
-The 16-thread number is not a queue limit. Splitting the hot path into isolated
-microbenchmarks (same laptop, release build, 16 threads) gives:
+`cargo run --release --features profile --example profile` runs an instrumented
+build. The counters are thread-local and flushed when a thread exits, so a shared
+atomic RMW is not added to every measurement; the `profile` feature is off by
+default, so normal builds have no `Instant::now()` on the hot path. Hot-path run:
+8 threads, 3 s, the same pool as the benchmark. Times are CPU time per acquire,
+summed across threads, so they include contention effects.
 
-| Component | Rate |
-|-----------|------|
-| `SegQueue` pop + push | ~19–26 Mops/s |
-| raw `AtomicU64::fetch_update` (single cache line) | ~7–8 Mops/s |
-| `fetch_update` + `fetch_sub` (one admit/release pair) | ~7.3 Mops/s |
-| full `try_acquire` + `release` | ~5.1 Mops/s |
+| Component | CPU time per acquire |
+|-----------|----------------------|
+| `available`/`ready` pop | ~379 ns |
+| `enqueue_by_capacity` push | ~306 ns |
+| `ArcSwap` map load | ~145 ns |
+| `Cluster::try_admit` (`fetch_update`) | ~90 ns |
+| `notify_one` when no waiters (waiter queue pop) | ~82 ns |
+| `Cluster::try_release` (`fetch_sub`) | ~66 ns |
 
-The queue runs at roughly four times the achieved throughput, so it is not the
-bottleneck. The limit is the per-cluster atomic accounting (`fetch_update` on
-`running`, `fetch_add` on `admissions`, `fetch_sub` on release), plus the
-`ArcSwap::load_full`, `HashMap` lookup, and `Arc<Cluster>` clone per call. That is
-also why `SegQueue` → `ArrayQueue` and one queue → two queues all land within noise:
-they change a component that is not on the critical path.
+The queue pop+push pair (~685 ns) is the largest component. A raw microbenchmark of
+one shared queue with the same 8-thread pop+push pattern gets ~8.0 Mops/s for
+`ArrayQueue` and ~8.1–8.6 Mops/s for `SegQueue`; the full path does ~4.1 Melem/s.
+So the queue *type* is irrelevant — the two are within noise — but the per-admission
+pop+push traffic is roughly half of the critical path. The other half is the atomics,
+`ArcSwap`, and `Arc` work.
+
+Waiter path, 2 s, one slot, 48 tasks:
+
+| Component | Per operation |
+|-----------|---------------|
+| `Notify::notify_one` signal (inside `notify_one`) | ~53 ns |
+| waiter queue pop in `notify_one` | ~69 ns |
+| waiter queue push | ~72 ns |
+| waiter registration | ~60 ns |
+| recheck after wakeup (`try_acquire`) | ~468 ns |
+
+The notify call itself is cheap; most of the wakeup cost is the full `try_acquire`
+retry that follows it. `select wait` is wall-clock blocked time, not CPU time, so it
+is reported separately rather than added to the totals.
+
+An earlier version of these notes claimed the queue was not on the critical path.
+That came from a microbenchmark that did not use one shared queue under the same
+contention. The measurement above is the one that matches the benchmark workload.
+The obvious next lever is to avoid the pop+push on the common path for clusters that
+stay in the high-capacity band (for example a stable snapshot plus a round-robin
+cursor, with the queue used only for the low-capacity band), or to shard the queue.
 
 ### Admission policy, and why
 
@@ -199,9 +227,10 @@ a per-operation atomic.
 
 The benchmark shows `ArrayQueue` at 16.63 / 9.01 / 5.05 versus 16.76 / 9.25 / 5.19 for
 the single `SegQueue` and 15.20 / 8.77 / 5.16 for the two-`SegQueue` split — all within
-noise. The queue type is not the bottleneck; the per-cluster atomics are. If queue
-traffic ever becomes the limit, a sharded/per-thread queue or a return to the scan are
-the obvious next steps.
+noise. The queue type is not the problem; the pop+push traffic and the per-cluster
+atomics are. If queue traffic becomes the main target, avoid re-queueing clusters that
+stay in the high-capacity band, or shard the queue; both are larger changes than
+swapping the queue implementation.
 
 ### Dependency note
 

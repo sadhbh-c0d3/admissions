@@ -4,6 +4,10 @@ version = "0.1.0"
 edition = "2021"
 publish = false
 
+[features]
+# Compile in the profiling counters used by `examples/profile.rs`.
+profile = []
+
 [dependencies]
 arc-swap = "1.9.5"
 crossbeam = "0.8.5"
