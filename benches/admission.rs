@@ -23,7 +23,7 @@ fn pool() -> Arc<ClusterPool> {
 fn bench(c: &mut Criterion) {
     let mut group = c.benchmark_group("acquire_release");
     // The M2 has 8 cores total, so 8 is the parallel limit; 16 is oversubscribed.
-    for threads in [1usize, 4, 8, 16] {
+    for threads in [1usize, 2, 4, 8, 16] {
         group.throughput(Throughput::Elements(threads as u64));
         group.bench_with_input(BenchmarkId::from_parameter(threads), &threads, |b, &threads| {
             let pool = pool();
