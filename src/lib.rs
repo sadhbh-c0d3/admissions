@@ -8,7 +8,6 @@
 //!
 //! See README.md for the tasks.
 
-use std::cmp::max;
 use std::collections::HashMap;
 use std::future::Future;
 use std::sync::atomic::{AtomicU64, AtomicU8, Ordering};
@@ -324,6 +323,9 @@ impl Cluster {
     /// to decide whether the cluster still needs to stay in the available
     /// queue.
     fn try_admit(&self) -> Option<(u64, u64)> {
+        // Snapshot the limit once so the admission bound and the caller's
+        // capacity-band decision use the same value, and so the CAS loop never
+        // reloads an atomic on a retry.
         let max_running = self.max_running.load(Ordering::Relaxed);
         let previous = self
             .running
@@ -595,7 +597,11 @@ impl ClusterGroup {
             let max_running = cluster.max_running();
             if running_before == max_running {
                 timed!(ENQUEUE_NS, {
-                    self.enqueue_by_capacity(cluster, running_before.saturating_sub(1), max_running);
+                    self.enqueue_by_capacity(
+                        cluster,
+                        running_before.saturating_sub(1),
+                        max_running,
+                    );
                 });
             }
             awaiter.notify_one();
