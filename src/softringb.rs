@@ -36,30 +36,19 @@ fn park_until<F: FnMut() -> bool>(
     queue: &SegQueue<thread::Thread>,
     count: &AtomicUsize,
 ) {
-    let current = thread::current();
-    let mut spins = 0;
-    let mut registered = false;
-
-    loop {
+    for _ in 0..RINGB_POLL_RETRIES {
         if ready() {
             return;
         }
+    }
 
-        if spins < RINGB_POLL_RETRIES {
-            spins += 1;
-            std::hint::spin_loop();
-            continue;
-        }
+    // Push before counting so a committer never pops an entry that is
+    // not reflected in the counter.
+    queue.push(thread::current());
+    count.fetch_add(1, Ordering::Relaxed);
 
-        if !registered {
-            // Push before counting so a committer never pops an entry that is
-            // not reflected in the counter.
-            queue.push(current.clone());
-            count.fetch_add(1, Ordering::AcqRel);
-            registered = true;
-            continue;
-        }
-
+    // Spin parking thread
+    while !ready() {
         thread::park_timeout(RINGB_PARK_TIMEOUT);
     }
 }

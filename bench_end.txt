@@ -1,48 +1,46 @@
+     Running benches/admission.rs (target/release/deps/admission-fc3009a284e567dd)
 Gnuplot not found, using plotters backend
-acquire_release/1       time:   [56.157 ns 56.243 ns 56.339 ns]
-                        thrpt:  [17.750 Melem/s 17.780 Melem/s 17.807 Melem/s]
+acquire_release/1       time:   [50.833 ns 50.934 ns 51.064 ns]
+                        thrpt:  [19.583 Melem/s 19.633 Melem/s 19.672 Melem/s]
                  change:
-                        time:   [+1.4760% +2.2359% +2.9182%] (p = 0.00 < 0.05)
-                        thrpt:  [-2.8355% -2.1870% -1.4546%]
-                        Performance has regressed.
-Found 9 outliers among 100 measurements (9.00%)
-  3 (3.00%) high mild
-  6 (6.00%) high severe
-acquire_release/2       time:   [342.46 ns 349.72 ns 356.05 ns]
-                        thrpt:  [5.6171 Melem/s 5.7189 Melem/s 5.8401 Melem/s]
-                 change:
-                        time:   [+0.1695% +2.4567% +4.7457%] (p = 0.04 < 0.05)
-                        thrpt:  [-4.5307% -2.3978% -0.1692%]
-                        Change within noise threshold.
-Found 17 outliers among 100 measurements (17.00%)
-  5 (5.00%) low severe
-  1 (1.00%) low mild
-  11 (11.00%) high mild
-acquire_release/4       time:   [535.41 ns 547.00 ns 560.23 ns]
-                        thrpt:  [7.1400 Melem/s 7.3126 Melem/s 7.4710 Melem/s]
-                 change:
-                        time:   [-0.7132% +1.3917% +3.5317%] (p = 0.23 > 0.05)
-                        thrpt:  [-3.4112% -1.3726% +0.7184%]
-                        No change in performance detected.
-Found 11 outliers among 100 measurements (11.00%)
-  4 (4.00%) high mild
-  7 (7.00%) high severe
-acquire_release/8       time:   [5.1862 µs 9.0010 µs 13.400 µs]
-                        thrpt:  [597.02 Kelem/s 888.79 Kelem/s 1.5425 Melem/s]
-                 change:
-                        time:   [-31.178% +13.814% +92.791%] (p = 0.62 > 0.05)
-                        thrpt:  [-48.130% -12.137% +45.301%]
-                        No change in performance detected.
-Found 19 outliers among 100 measurements (19.00%)
-  2 (2.00%) high mild
-  17 (17.00%) high severe
-acquire_release/16      time:   [4.2061 µs 7.5844 µs 11.754 µs]
-                        thrpt:  [1.3612 Melem/s 2.1096 Melem/s 3.8040 Melem/s]
-                 change:
-                        time:   [-86.164% -73.051% -51.638%] (p = 0.00 < 0.05)
-                        thrpt:  [+106.78% +271.08% +622.77%]
+                        time:   [-9.9024% -9.3980% -8.8828%] (p = 0.00 < 0.05)
+                        thrpt:  [+9.7488% +10.373% +10.991%]
                         Performance has improved.
-Found 13 outliers among 100 measurements (13.00%)
+Found 12 outliers among 100 measurements (12.00%)
+  7 (7.00%) high mild
+  5 (5.00%) high severe
+acquire_release/2       time:   [320.76 ns 326.84 ns 332.58 ns]
+                        thrpt:  [6.0136 Melem/s 6.1191 Melem/s 6.2352 Melem/s]
+                 change:
+                        time:   [-7.7592% -5.7497% -3.3747%] (p = 0.00 < 0.05)
+                        thrpt:  [+3.4926% +6.1005% +8.4119%]
+                        Performance has improved.
+Found 18 outliers among 100 measurements (18.00%)
+  3 (3.00%) low severe
+  4 (4.00%) low mild
+  9 (9.00%) high mild
+  2 (2.00%) high severe
+acquire_release/4       time:   [527.80 ns 532.00 ns 536.54 ns]
+                        thrpt:  [7.4551 Melem/s 7.5188 Melem/s 7.5786 Melem/s]
+                 change:
+                        time:   [-3.3564% -1.2182% +0.7998%] (p = 0.27 > 0.05)
+                        thrpt:  [-0.7935% +1.2332% +3.4729%]
+                        No change in performance detected.
+Found 7 outliers among 100 measurements (7.00%)
   4 (4.00%) high mild
-  9 (9.00%) high severe
+  3 (3.00%) high severe
+acquire_release/8       time:   [14.982 µs 20.257 µs 25.796 µs]
+                        thrpt:  [310.12 Kelem/s 394.92 Kelem/s 533.98 Kelem/s]
+                 change:
+                        time:   [+23.176% +86.381% +189.31%] (p = 0.00 < 0.05)
+                        thrpt:  [-65.436% -46.346% -18.816%]
+                        Performance has regressed.
+acquire_release/16      time:   [25.511 µs 40.646 µs 57.517 µs]
+                        thrpt:  [278.18 Kelem/s 393.64 Kelem/s 627.18 Kelem/s]
+                 change:
+                        time:   [+143.54% +322.64% +708.61%] (p = 0.00 < 0.05)
+                        thrpt:  [-87.633% -76.339% -58.940%]
+                        Performance has regressed.
+Found 6 outliers among 100 measurements (6.00%)
+  6 (6.00%) high mild
 
