@@ -19,13 +19,12 @@ use crossbeam::queue::SegQueue;
 use tokio::sync::Notify;
 use tokio::time::{sleep_until, Instant};
 
-mod ringb;
-mod softringb;
-
-pub use ringb::{
-    RingB, RingBReadPos, RingBStream, RingBStreamReader, RingBStreamWriter, RingBWritePos,
+pub use ringb_rs::{
+    ringb::{
+        RingB, RingBReadPos, RingBStream, RingBStreamReader, RingBStreamWriter, RingBWritePos,
+    },
+    softringb::SoftRingBStream,
 };
-pub use softringb::SoftRingBStream;
 
 #[cfg(feature = "profile")]
 macro_rules! timed {
