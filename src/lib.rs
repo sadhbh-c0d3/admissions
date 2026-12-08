@@ -10,7 +10,7 @@
 
 use std::collections::HashMap;
 use std::future::Future;
-use std::sync::atomic::{AtomicU64, AtomicU8, Ordering};
+use std::sync::atomic::{AtomicI64, AtomicU64, AtomicU8, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -242,6 +242,110 @@ pub mod prof {
             "  select wait     {:>9.1} ms  (wall time blocked)",
             ms(load(WAIT_SELECT_NS)),
         );
+    }
+}
+
+pub struct RingB<const N: i64> {
+    next_write_pos: AtomicI64,
+    last_write_pos: AtomicI64,
+    next_read_pos: AtomicI64,
+    last_read_pos: AtomicI64,
+}
+
+impl<const N: i64> RingB<N> {
+    pub fn new() -> Self {
+        Self {
+            next_write_pos: AtomicI64::new(-1),
+            last_write_pos: AtomicI64::new(-1),
+            next_read_pos: AtomicI64::new(-1),
+            last_read_pos: AtomicI64::new(-1),
+        }
+    }
+}
+
+pub struct RingBWritePos<const N: i64> {
+    ringb: Arc<RingB<N>>,
+    current_write_pos: i64,
+}
+
+impl<const N: i64> RingBWritePos<N> {
+    pub fn new(ringb: Arc<RingB<N>>) -> Self {
+        Self {
+            ringb,
+            current_write_pos: -1,
+        }
+    }
+
+    pub fn available_write(&self) -> i64 {
+        N + self.ringb.last_read_pos.load(Ordering::Acquire) - self.current_write_pos + 1
+    }
+
+    pub fn begin_write(&mut self) -> i64 {
+        self.current_write_pos = 1 + self.ringb.next_write_pos.fetch_add(1, Ordering::Release);
+
+        while self.available_write() < 0 {}
+
+        let buffer_pos = self.current_write_pos & (N - 1);
+        buffer_pos
+    }
+
+    pub fn commit_write(&mut self) {
+        let last_write_pos = self.current_write_pos - 1;
+
+        while self
+            .ringb
+            .last_write_pos
+            .compare_exchange(
+                last_write_pos,
+                last_write_pos + 1,
+                Ordering::Release,
+                Ordering::Acquire,
+            )
+            .is_err()
+        {}
+    }
+}
+
+pub struct RingBReadPos<const N: i64> {
+    ringb: Arc<RingB<N>>,
+    current_read_pos: i64,
+}
+
+impl<const N: i64> RingBReadPos<N> {
+    pub fn new(ringb: Arc<RingB<N>>) -> Self {
+        Self {
+            ringb,
+            current_read_pos: -1,
+        }
+    }
+
+    pub fn available_read(&self) -> i64 {
+        self.ringb.last_write_pos.load(Ordering::Acquire) - self.current_read_pos + 1
+    }
+
+    pub fn begin_read(&mut self) -> i64 {
+        self.current_read_pos = 1 + self.ringb.next_read_pos.fetch_add(1, Ordering::Release);
+
+        while self.available_read() < 0 {}
+
+        let buffer_pos = self.current_read_pos & (N - 1);
+        buffer_pos
+    }
+
+    pub fn commit_read(&mut self) {
+        let last_read_pos = self.current_read_pos - 1;
+
+        while self
+            .ringb
+            .last_read_pos
+            .compare_exchange(
+                last_read_pos,
+                last_read_pos + 1,
+                Ordering::Release,
+                Ordering::Acquire,
+            )
+            .is_err()
+        {}
     }
 }
 
