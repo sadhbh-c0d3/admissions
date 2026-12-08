@@ -546,9 +546,6 @@ impl ClusterGroup {
         // Non-blocking: if the ring is full, overflow into the unbounded list.
         if capacity > max_running / 2 {
             self.available.push(Arc::clone(cluster));
-            // if !self.available.try_push(Arc::clone(cluster)) {
-            //     self.ready.push(Arc::clone(cluster));
-            // }
         } else {
             self.ready.push(Arc::clone(cluster));
         }

@@ -127,10 +127,11 @@ impl<T, const N: usize> SoftRingBStream<T, N> {
                 &self.awaiting_write_count,
             );
             *self.stream.data.get_at(pos) = Some(value);
-            // The slot is written; only earlier writers can still hold us up.
-            while !writer.ringb_write_pos.poll_commit_write() {
-                std::hint::spin_loop();
-            }
+            park_until(
+                || writer.ringb_write_pos.poll_commit_write(),
+                &self.awaiting_write,
+                &self.awaiting_write_count,
+            );
         }
         self.notify_readers();
     }
@@ -151,9 +152,11 @@ impl<T, const N: usize> SoftRingBStream<T, N> {
                 .get_at(pos)
                 .take()
                 .expect("ring buffer slot is empty");
-            while !reader.ringb_read_pos.poll_commit_read() {
-                std::hint::spin_loop();
-            }
+            park_until(
+                || reader.ringb_read_pos.poll_commit_read(),
+                &self.awaiting_read,
+                &self.awaiting_read_count,
+            );
             self.notify_writers();
             item
         }
