@@ -247,6 +247,25 @@ pub mod prof {
     }
 }
 
+#[cfg_attr(
+    not(any(
+        target_arch = "x86_64",
+        target_arch = "aarch64",
+        target_arch = "arm64ec",
+        target_arch = "powerpc64",
+        target_arch = "arm",
+        target_arch = "mips",
+        target_arch = "mips32r6",
+        target_arch = "mips64",
+        target_arch = "mips64r6",
+        target_arch = "sparc",
+        target_arch = "hexagon",
+        target_arch = "m68k",
+        target_arch = "s390x",
+    )),
+    repr(align(64))
+)]
+#[repr(C)]
 pub struct RingB<const N: usize> {
     next_write_pos: AtomicIsize,
     last_write_pos: AtomicIsize,
@@ -293,7 +312,7 @@ impl<const N: usize> RingBWritePos<N> {
             .next_write_pos
             .fetch_add(1, Ordering::Release)
             .unchecked_add(1);
-        while self.available_write() < 0 {}
+        while self.available_write() < 1 {}
         let buffer_pos = self.current_write_pos & usize::cast_signed(N).unchecked_sub(1);
         buffer_pos
     }
@@ -330,7 +349,8 @@ impl<const N: usize> RingBReadPos<N> {
         (*self.ringb)
             .last_write_pos
             .load(Ordering::Acquire)
-            .unchecked_sub(self.current_read_pos.unchecked_add(1))
+            .unchecked_sub(self.current_read_pos)
+            .unchecked_add(1)
     }
 
     pub unsafe fn begin_read(&mut self) -> isize {
@@ -338,7 +358,7 @@ impl<const N: usize> RingBReadPos<N> {
             .next_read_pos
             .fetch_add(1, Ordering::Release)
             .unchecked_add(1);
-        while self.available_read() < 0 {}
+        while self.available_read() < 1 {}
         let buffer_pos = self.current_read_pos & usize::cast_signed(N).unchecked_sub(1);
         buffer_pos
     }
@@ -363,26 +383,39 @@ pub struct RingBStreamData<T, const N: usize> {
     data: UnsafeCell<[T; N]>,
 }
 
+impl<T: Default, const N: usize> RingBStreamData<T, N> {
+    pub fn new() -> Self {
+        Self {
+            ringb: UnsafeCell::new(RingB::new()),
+            data: UnsafeCell::new(std::array::from_fn(|_| T::default()))
+        }
+    }
+}
+
 impl<T, const N: usize> RingBStreamData<T, N> {
     pub unsafe fn get_ringb(&self) -> *mut RingB<N> {
         self.ringb.get()
     }
 
+    #[allow(clippy::mut_from_ref)]
     pub unsafe fn get_at(&self, index: isize) -> &mut T {
         let ptr = self.data.get();
         &mut (*ptr)[isize::cast_unsigned(index)]
     }
 }
 
-pub struct RingBInputStream<T, const N: usize> {
+pub struct RingBStream<T, const N: usize> {
+    ringb_write_pos: UnsafeCell<RingBWritePos<N>>,
     ringb_read_pos: UnsafeCell<RingBReadPos<N>>,
     data: Arc<RingBStreamData<T, N>>,
 }
 
-impl<T, const N: usize> RingBInputStream<T, N> {
-    pub fn new(data: Arc<RingBStreamData<T, N>>) -> Self {
+impl<T: Default, const N: usize> RingBStream<T, N> {
+    pub fn new() -> Self {
         unsafe {
+            let data = Arc::new(RingBStreamData::new());
             Self {
+                ringb_write_pos: UnsafeCell::new(RingBWritePos::new(data.get_ringb())),
                 ringb_read_pos: UnsafeCell::new(RingBReadPos::new(data.get_ringb())),
                 data,
             }
@@ -398,22 +431,6 @@ impl<T, const N: usize> RingBInputStream<T, N> {
             item
         }
     }
-}
-
-pub struct RingBOutputStream<T, const N: usize> {
-    ringb_write_pos: UnsafeCell<RingBWritePos<N>>,
-    data: Arc<RingBStreamData<T, N>>,
-}
-
-impl<T, const N: usize> RingBOutputStream<T, N> {
-    pub fn new(data: Arc<RingBStreamData<T, N>>) -> Self {
-        unsafe {
-            Self {
-                ringb_write_pos: UnsafeCell::new(RingBWritePos::new(data.get_ringb())),
-                data,
-            }
-        }
-    }
     
     pub fn push(&self, value: T) {
         unsafe  {
@@ -424,6 +441,23 @@ impl<T, const N: usize> RingBOutputStream<T, N> {
         }
     }
 }
+
+impl<T, const N: usize> RingBStream<T, N> {
+    /// Create another stream position over the same ring-buffer.
+    ///
+    /// Each handle has its own read and write position, so separate threads can
+    /// use separate handles for SPSC, SPMC, MPSC or MPMC, as in the C API.
+    pub fn handle(&self) -> Self {
+        unsafe {
+            Self {
+                ringb_write_pos: UnsafeCell::new(RingBWritePos::new(self.data.get_ringb())),
+                ringb_read_pos: UnsafeCell::new(RingBReadPos::new(self.data.get_ringb())),
+                data: Arc::clone(&self.data),
+            }
+        }
+    }
+}
+
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ClusterConfig {
