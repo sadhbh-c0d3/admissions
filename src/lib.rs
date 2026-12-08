@@ -15,7 +15,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use arc_swap::ArcSwap;
-use crossbeam::queue::SegQueue;
+use crossbeam::queue::{ArrayQueue, SegQueue};
 use tokio::sync::Notify;
 use tokio::time::{sleep_until, Instant};
 
@@ -228,7 +228,10 @@ impl Drop for WaiterGuard {
 
 struct ClusterGroup {
     clusters: HashMap<String, Arc<Cluster>>,
-    available: SegQueue<Arc<Cluster>>,
+    /// Clusters with more than 50% of their capacity free.
+    available: ArrayQueue<Arc<Cluster>>,
+    /// Clusters with at most 50% of their capacity free, but not full.
+    ready: ArrayQueue<Arc<Cluster>>,
     awaiter: Arc<ClusterGroupAwaiter>,
 }
 
@@ -241,7 +244,6 @@ impl ClusterGroup {
     /// when a cluster with the same name already exists.
     fn from_config_preserving(config: &[ClusterConfig], current: Option<&ClusterGroup>) -> Self {
         let mut clusters = HashMap::with_capacity(config.len());
-        let available = SegQueue::new();
 
         for cluster_config in config {
             let cluster = current
@@ -253,7 +255,6 @@ impl ClusterGroup {
                 .max_running
                 .store(cluster_config.max_running, Ordering::SeqCst);
 
-            available.push(Arc::clone(&cluster));
             clusters.insert(cluster_config.name.clone(), cluster);
         }
 
@@ -261,22 +262,45 @@ impl ClusterGroup {
             .map(|group| Arc::clone(&group.awaiter))
             .unwrap_or_else(|| Arc::new(ClusterGroupAwaiter::default()));
 
-        Self {
+        // Normally there is at most one entry per cluster, so `clusters.len()`
+        // is the exact bound. The empty-queue scan can briefly enqueue a
+        // cluster a second time under heavy contention, so leave headroom;
+        // `enqueue_by_capacity` drops a push only if that headroom is exceeded.
+        let capacity = clusters.len().saturating_mul(4).max(1);
+
+        let group = Self {
             clusters,
-            available,
+            available: ArrayQueue::new(capacity),
+            ready: ArrayQueue::new(capacity),
             awaiter,
+        };
+
+        for cluster in group.clusters.values() {
+            group.enqueue_by_capacity(cluster, cluster.running());
+        }
+
+        group
+    }
+
+    /// Condition 1: high-capacity clusters go to `available`, the rest to
+    /// `ready`. A full cluster is not queued at all.
+    fn enqueue_by_capacity(&self, cluster: &Arc<Cluster>, running: u64) {
+        let max_running = cluster.max_running();
+        let capacity = max_running.saturating_sub(running);
+        if capacity == 0 {
+            return;
+        }
+
+        if capacity > max_running / 2 {
+            let _ = self.available.push(Arc::clone(cluster));
+        } else {
+            let _ = self.ready.push(Arc::clone(cluster));
         }
     }
 
     fn try_admit(&self, cluster: &Arc<Cluster>) -> Option<String> {
         let running_after = cluster.try_admit()?;
-
-        // Only keep the cluster in the queue while it still has capacity.
-        // The `0 -> 1` transition is handled by `release`.
-        if cluster.max_running().saturating_sub(running_after) > 0 {
-            self.available.push(Arc::clone(cluster));
-        }
-
+        self.enqueue_by_capacity(cluster, running_after);
         Some(cluster.name.clone())
     }
 
@@ -292,7 +316,15 @@ impl ClusterGroup {
                 continue;
             }
 
-            // The queue is empty. That normally means the group is full, but
+            // `available` is empty: rotate through `ready`, reclassifying each
+            // cluster after the admission.
+            while let Some(cluster) = self.ready.pop() {
+                if let Some(name) = self.try_admit(&cluster) {
+                    return Ok((cluster, name));
+                }
+            }
+
+            // Both queues are empty. That normally means the group is full, but
             // it is also briefly true while another thread has popped the only
             // entry and is about to put it back. Scan the clusters so we don't
             // report `Busy` while capacity is actually free.
@@ -308,10 +340,10 @@ impl ClusterGroup {
 
     fn release(&self, cluster: &Arc<Cluster>, awaiter: &ClusterGroupAwaiter) {
         if let Some(running_before) = cluster.try_release() {
-            // The cluster was full before this release and has a free slot
-            // now, so it needs to re-enter the available queue.
+            // Only the release that takes the cluster from full to not-full
+            // has to re-queue it; otherwise it is already in one of the queues.
             if running_before == cluster.max_running() {
-                self.available.push(Arc::clone(cluster));
+                self.enqueue_by_capacity(cluster, running_before.saturating_sub(1));
             }
             awaiter.notify_one();
         }
@@ -345,7 +377,8 @@ impl ClusterPool {
         groups.get(group).map(f)
     }
 
-    /// Admit one query to the least-loaded cluster of `group`, or fail fast with `Busy`.
+    /// Admit one query to a cluster of `group` that has free capacity, or fail
+    /// fast with `Busy`.
     pub fn try_acquire(self: &Arc<Self>, group: &str) -> Result<Permit, AcquireError> {
         let Some(result) = self.with_group(group, |cluster_group| {
             cluster_group.try_acquire().map(|(cluster, name)| {
@@ -461,11 +494,11 @@ impl ClusterPool {
                     return;
                 }
 
-                // A cluster with spare capacity is kept in the queue; one that
+                // A cluster with spare capacity is kept in a queue; one that
                 // was full is not. Re-add it when capacity is raised.
                 let running = cluster.running();
                 if max_running > old_max && running >= old_max && running < max_running {
-                    cluster_group.available.push(Arc::clone(cluster));
+                    cluster_group.enqueue_by_capacity(cluster, running);
                 }
 
                 if max_running > old_max {
@@ -511,9 +544,9 @@ impl ClusterPool {
                 let max_running = cluster.max_running();
 
                 // The engine says there is spare capacity again, but the
-                // cluster was full (and therefore out of the queue).
+                // cluster was full (and therefore out of both queues).
                 if target < max_running && previous >= max_running {
-                    cluster_group.available.push(Arc::clone(cluster));
+                    cluster_group.enqueue_by_capacity(cluster, target);
                 }
             }
         });
