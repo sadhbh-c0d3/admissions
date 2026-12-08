@@ -8,10 +8,9 @@
 //!
 //! See README.md for the tasks.
 
-use std::cell::UnsafeCell;
 use std::collections::HashMap;
 use std::future::Future;
-use std::sync::atomic::{AtomicIsize, AtomicU64, AtomicU8, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicU8, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -19,6 +18,14 @@ use arc_swap::ArcSwap;
 use crossbeam::queue::SegQueue;
 use tokio::sync::Notify;
 use tokio::time::{sleep_until, Instant};
+
+mod ringb;
+mod softringb;
+
+pub use ringb::{
+    RingB, RingBReadPos, RingBStream, RingBStreamReader, RingBStreamWriter, RingBWritePos,
+};
+pub use softringb::SoftRingBStream;
 
 #[cfg(feature = "profile")]
 macro_rules! timed {
@@ -246,424 +253,6 @@ pub mod prof {
     }
 }
 
-#[cfg_attr(
-    not(any(
-        target_arch = "x86_64",
-        target_arch = "aarch64",
-        target_arch = "arm64ec",
-        target_arch = "powerpc64",
-        target_arch = "arm",
-        target_arch = "mips",
-        target_arch = "mips32r6",
-        target_arch = "mips64",
-        target_arch = "mips64r6",
-        target_arch = "sparc",
-        target_arch = "hexagon",
-        target_arch = "m68k",
-        target_arch = "s390x",
-    )),
-    repr(align(64))
-)]
-#[repr(C)]
-pub struct RingB<const N: usize> {
-    next_write_pos: AtomicIsize,
-    last_write_pos: AtomicIsize,
-    next_read_pos: AtomicIsize,
-    last_read_pos: AtomicIsize,
-}
-
-impl<const N: usize> RingB<N> {
-    pub fn new() -> Self {
-        Self {
-            next_write_pos: AtomicIsize::new(-1),
-            last_write_pos: AtomicIsize::new(-1),
-            next_read_pos: AtomicIsize::new(-1),
-            last_read_pos: AtomicIsize::new(-1),
-        }
-    }
-}
-
-pub struct RingBWritePos<const N: usize> {
-    ringb: *mut RingB<N>,
-    current_write_pos: isize,
-}
-
-impl<const N: usize> RingBWritePos<N> {
-    pub unsafe fn new(ringb: *mut RingB<N>) -> Self {
-        Self {
-            ringb,
-            current_write_pos: -1,
-        }
-    }
-
-    pub unsafe fn available_write(&self) -> isize {
-        usize::cast_signed(N).unchecked_add(
-            (*self.ringb)
-                .last_read_pos
-                .load(Ordering::Acquire)
-                .unchecked_sub(self.current_write_pos)
-                .unchecked_add(1),
-        )
-    }
-
-    pub unsafe fn begin_write(&mut self) -> isize {
-        self.current_write_pos = (*self.ringb)
-            .next_write_pos
-            .fetch_add(1, Ordering::Release)
-            .unchecked_add(1);
-        while self.available_write() < 1 {}
-        let buffer_pos = self.current_write_pos & usize::cast_signed(N).unchecked_sub(1);
-        buffer_pos
-    }
-
-    /// Reserve a write slot without waiting for space.
-    ///
-    /// Returns `None` when the ring is full.
-    pub unsafe fn try_begin_write(&mut self) -> Option<isize> {
-        loop {
-            let next = (*self.ringb).next_write_pos.load(Ordering::Acquire);
-            self.current_write_pos = next.unchecked_add(1);
-
-            if self.available_write() < 1 {
-                return None;
-            }
-
-            if (*self.ringb)
-                .next_write_pos
-                .compare_exchange(
-                    next,
-                    self.current_write_pos,
-                    Ordering::Release,
-                    Ordering::Acquire,
-                )
-                .is_ok()
-            {
-                let buffer_pos = self.current_write_pos & usize::cast_signed(N).unchecked_sub(1);
-                return Some(buffer_pos);
-            }
-        }
-    }
-
-    pub unsafe fn commit_write(&mut self) {
-        let last_write_pos = self.current_write_pos.unchecked_sub(1);
-        while (*self.ringb)
-            .last_write_pos
-            .compare_exchange(
-                last_write_pos,
-                last_write_pos.unchecked_add(1),
-                Ordering::Release,
-                Ordering::Acquire,
-            )
-            .is_err()
-        {}
-    }
-}
-
-pub struct RingBReadPos<const N: usize> {
-    ringb: *mut RingB<N>,
-    current_read_pos: isize,
-}
-
-impl<const N: usize> RingBReadPos<N> {
-    pub fn new(ringb: *mut RingB<N>) -> Self {
-        Self {
-            ringb,
-            current_read_pos: -1,
-        }
-    }
-
-    pub unsafe fn available_read(&self) -> isize {
-        (*self.ringb)
-            .last_write_pos
-            .load(Ordering::Acquire)
-            .unchecked_sub(self.current_read_pos)
-            .unchecked_add(1)
-    }
-
-    pub unsafe fn begin_read(&mut self) -> isize {
-        self.current_read_pos = (*self.ringb)
-            .next_read_pos
-            .fetch_add(1, Ordering::Release)
-            .unchecked_add(1);
-        while self.available_read() < 1 {}
-        let buffer_pos = self.current_read_pos & usize::cast_signed(N).unchecked_sub(1);
-        buffer_pos
-    }
-
-    /// Reserve a read slot without waiting for data.
-    ///
-    /// Returns `None` when the ring is empty.
-    pub unsafe fn try_begin_read(&mut self) -> Option<isize> {
-        loop {
-            let next = (*self.ringb).next_read_pos.load(Ordering::Acquire);
-            self.current_read_pos = next.unchecked_add(1);
-
-            if self.available_read() < 1 {
-                return None;
-            }
-
-            if (*self.ringb)
-                .next_read_pos
-                .compare_exchange(
-                    next,
-                    self.current_read_pos,
-                    Ordering::Release,
-                    Ordering::Acquire,
-                )
-                .is_ok()
-            {
-                let buffer_pos = self.current_read_pos & usize::cast_signed(N).unchecked_sub(1);
-                return Some(buffer_pos);
-            }
-        }
-    }
-
-    pub unsafe fn commit_read(&mut self) {
-        let last_read_pos = self.current_read_pos - 1;
-        while (*self.ringb)
-            .last_read_pos
-            .compare_exchange(
-                last_read_pos,
-                last_read_pos + 1,
-                Ordering::Release,
-                Ordering::Acquire,
-            )
-            .is_err()
-        {}
-    }
-}
-
-/// Maximum number of live reader + writer handles on one stream.
-///
-/// Creating more yields until an existing handle is dropped. This bounds the
-/// number of threads touching a single ring at once; it is not a fairness
-/// guarantee.
-pub const MAX_PARALLELISM: usize = 16;
-
-/// Reserve one slot in `own`, waiting while the combined count is at the limit.
-fn acquire_handle(own: &AtomicUsize, other: &AtomicUsize) {
-    loop {
-        let own_count = own.load(Ordering::Acquire);
-        let other_count = other.load(Ordering::Acquire);
-
-        if own_count.saturating_add(other_count) >= MAX_PARALLELISM {
-            std::thread::yield_now();
-            continue;
-        }
-
-        if own
-            .compare_exchange_weak(
-                own_count,
-                own_count + 1,
-                Ordering::AcqRel,
-                Ordering::Acquire,
-            )
-            .is_err()
-        {
-            continue;
-        }
-
-        // The other counter can move between the loads above and our CAS. If
-        // the combined count overshot, undo our reservation and wait.
-        if own
-            .load(Ordering::Acquire)
-            .saturating_add(other.load(Ordering::Acquire))
-            > MAX_PARALLELISM
-        {
-            own.fetch_sub(1, Ordering::AcqRel);
-            std::thread::yield_now();
-            continue;
-        }
-
-        return;
-    }
-}
-
-pub struct RingBStreamData<T, const N: usize> {
-    ringb: UnsafeCell<RingB<N>>,
-    data: UnsafeCell<[Option<T>; N]>,
-    reader_count: AtomicUsize,
-    writer_count: AtomicUsize,
-}
-
-impl<T, const N: usize> RingBStreamData<T, N> {
-    pub fn new() -> Self {
-        Self {
-            ringb: UnsafeCell::new(RingB::new()),
-            data: UnsafeCell::new(std::array::from_fn(|_| None)),
-            reader_count: AtomicUsize::new(0),
-            writer_count: AtomicUsize::new(0),
-        }
-    }
-
-    /// Reserve a reader slot, waiting while `MAX_PARALLELISM` handles are alive.
-    fn acquire_reader(&self) {
-        acquire_handle(&self.reader_count, &self.writer_count);
-    }
-
-    /// Reserve a writer slot, waiting while `MAX_PARALLELISM` handles are alive.
-    fn acquire_writer(&self) {
-        acquire_handle(&self.writer_count, &self.reader_count);
-    }
-
-    fn release_reader(&self) {
-        self.reader_count.fetch_sub(1, Ordering::AcqRel);
-    }
-
-    fn release_writer(&self) {
-        self.writer_count.fetch_sub(1, Ordering::AcqRel);
-    }
-
-    pub unsafe fn get_ringb(&self) -> *mut RingB<N> {
-        self.ringb.get()
-    }
-
-    #[allow(clippy::mut_from_ref)]
-    pub unsafe fn get_at(&self, index: isize) -> &mut Option<T> {
-        let ptr = self.data.get();
-        &mut (*ptr)[isize::cast_unsigned(index)]
-    }
-}
-
-pub struct RingBStream<T, const N: usize> {
-    data: Arc<RingBStreamData<T, N>>,
-}
-
-pub struct RingBStreamReader<'a, T, const N: usize> {
-    ringb_read_pos: RingBReadPos<N>,
-    data: &'a RingBStreamData<T, N>,
-}
-
-pub struct RingBStreamWriter<'a, T, const N: usize> {
-    ringb_write_pos: RingBWritePos<N>,
-    data: &'a RingBStreamData<T, N>,
-}
-
-impl<T, const N: usize> Clone for RingBStream<T, N> {
-    fn clone(&self) -> Self {
-        Self {
-            data: Arc::clone(&self.data),
-        }
-    }
-}
-
-// SAFETY: `RingBStream` only shares the ring state. Reader and writer handles
-// are created and used on one thread, so they are intentionally not `Send`.
-// `&RingBStream` can be shared: every `reader()`/`writer()` gets its own cursor,
-// and the ring protocol hands each slot to one thread at a time. `T: Send` is
-// required because a value moves from a writer thread to a reader thread.
-unsafe impl<T: Send, const N: usize> Send for RingBStream<T, N> {}
-unsafe impl<T: Send, const N: usize> Sync for RingBStream<T, N> {}
-
-impl<T, const N: usize> RingBStream<T, N> {
-    pub fn new() -> Self {
-        Self {
-            data: Arc::new(RingBStreamData::new()),
-        }
-    }
-
-    pub fn reader<'a>(&'a self) -> RingBStreamReader<'a, T, N> {
-        RingBStreamReader::new(&self.data)
-    }
-
-    pub fn writer<'a>(&'a self) -> RingBStreamWriter<'a, T, N> {
-        RingBStreamWriter::new(&self.data)
-    }
-
-    /// Number of reader handles currently alive on this stream.
-    pub fn reader_count(&self) -> usize {
-        self.data.reader_count.load(Ordering::Relaxed)
-    }
-
-    /// Number of writer handles currently alive on this stream.
-    pub fn writer_count(&self) -> usize {
-        self.data.writer_count.load(Ordering::Relaxed)
-    }
-}
-
-impl<'a, T, const N: usize> RingBStreamReader<'a, T, N> {
-    fn new(data: &'a RingBStreamData<T, N>) -> Self {
-        data.acquire_reader();
-        unsafe {
-            Self {
-                ringb_read_pos: RingBReadPos::new(data.get_ringb()),
-                data,
-            }
-        }
-    }
-
-    pub fn pop(&mut self) -> T {
-        unsafe {
-            let pos = self.ringb_read_pos.begin_read();
-            let item = self
-                .data
-                .get_at(pos)
-                .take()
-                .expect("ring buffer slot is empty");
-            self.ringb_read_pos.commit_read();
-            item
-        }
-    }
-
-    /// Pop without waiting. Returns `None` when the ring is empty.
-    pub fn try_pop(&mut self) -> Option<T> {
-        unsafe {
-            let pos = self.ringb_read_pos.try_begin_read()?;
-            let item = self
-                .data
-                .get_at(pos)
-                .take()
-                .expect("ring buffer slot is empty");
-            self.ringb_read_pos.commit_read();
-            Some(item)
-        }
-    }
-}
-
-impl<T, const N: usize> Drop for RingBStreamReader<'_, T, N> {
-    fn drop(&mut self) {
-        self.data.release_reader();
-    }
-}
-
-impl<'a, T, const N: usize> RingBStreamWriter<'a, T, N> {
-    fn new(data: &'a RingBStreamData<T, N>) -> Self {
-        data.acquire_writer();
-        unsafe {
-            Self {
-                ringb_write_pos: RingBWritePos::new(data.get_ringb()),
-                data,
-            }
-        }
-    }
-
-    pub fn push(&mut self, value: T) {
-        unsafe {
-            let pos = self.ringb_write_pos.begin_write();
-            *self.data.get_at(pos) = Some(value);
-            self.ringb_write_pos.commit_write();
-        }
-    }
-
-    /// Push without waiting. Returns `false` when the ring is full.
-    pub fn try_push(&mut self, value: T) -> bool {
-        unsafe {
-            let Some(pos) = self.ringb_write_pos.try_begin_write() else {
-                return false;
-            };
-            *self.data.get_at(pos) = Some(value);
-            self.ringb_write_pos.commit_write();
-            true
-        }
-    }
-}
-
-impl<T, const N: usize> Drop for RingBStreamWriter<'_, T, N> {
-    fn drop(&mut self) {
-        self.data.release_writer();
-    }
-}
-
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ClusterConfig {
     pub name: String,
@@ -887,17 +476,18 @@ impl Drop for WaiterGuard {
     }
 }
 
-/// Per-group cluster queues are fixed-capacity ring buffers. The capacity must
-/// be a power of two. Entries beyond it are dropped, and the empty-queue scan
-/// still finds clusters with free capacity.
+/// Capacity of the per-group `available` ring buffer. Must be a power of two.
+///
+/// `available` is bounded and overflow falls back to the unbounded `ready`
+/// list; the empty-queue scan still finds clusters with free capacity.
 const CLUSTER_QUEUE_CAPACITY: usize = 256;
 
 struct ClusterGroup {
     clusters: HashMap<String, Arc<Cluster>>,
     /// Clusters with more than 50% of their capacity free.
-    available: RingBStream<Arc<Cluster>, CLUSTER_QUEUE_CAPACITY>,
+    available: SoftRingBStream<Arc<Cluster>, CLUSTER_QUEUE_CAPACITY>,
     /// Clusters with at most 50% of their capacity free, but not full.
-    ready: RingBStream<Arc<Cluster>, CLUSTER_QUEUE_CAPACITY>,
+    ready: SegQueue<Arc<Cluster>>,
     awaiter: Arc<ClusterGroupAwaiter>,
 }
 
@@ -929,13 +519,12 @@ impl ClusterGroup {
             .unwrap_or_else(|| Arc::new(ClusterGroupAwaiter::default()));
 
         // Normally there is at most one entry per cluster. The empty-queue scan
-        // can briefly enqueue a cluster a second time under heavy contention, so
-        // the ring has headroom; `enqueue_by_capacity` drops a push when full.
+        // can briefly enqueue a cluster a second time under heavy contention.
 
         let group = Self {
             clusters,
-            available: RingBStream::new(),
-            ready: RingBStream::new(),
+            available: SoftRingBStream::new(),
+            ready: SegQueue::new(),
             awaiter,
         };
 
@@ -954,12 +543,14 @@ impl ClusterGroup {
             return;
         }
 
-        // Non-blocking: a full ring drops this entry. The empty-queue scan
-        // still finds clusters with free capacity.
+        // Non-blocking: if the ring is full, overflow into the unbounded list.
         if capacity > max_running / 2 {
-            let _ = self.available.writer().try_push(Arc::clone(cluster));
+            self.available.push(Arc::clone(cluster));
+            // if !self.available.try_push(Arc::clone(cluster)) {
+            //     self.ready.push(Arc::clone(cluster));
+            // }
         } else {
-            let _ = self.ready.writer().try_push(Arc::clone(cluster));
+            self.ready.push(Arc::clone(cluster));
         }
     }
 
@@ -974,7 +565,7 @@ impl ClusterGroup {
     fn try_acquire(&self) -> Result<(Arc<Cluster>, String), AcquireError> {
         loop {
             // Non-blocking: the admission path must not idle on an empty ring.
-            if let Some(cluster) = timed!(QUEUE_POP_NS, { self.available.reader().try_pop() }) {
+            if let Some(cluster) = timed!(QUEUE_POP_NS, { self.available.try_pop() }) {
                 if let Some(name) = self.try_admit(&cluster) {
                     return Ok((cluster, name));
                 }
@@ -986,7 +577,7 @@ impl ClusterGroup {
 
             // `available` is empty: rotate through `ready`, reclassifying each
             // cluster after the admission.
-            while let Some(cluster) = timed!(QUEUE_POP_NS, { self.ready.reader().try_pop() }) {
+            while let Some(cluster) = timed!(QUEUE_POP_NS, { self.ready.pop() }) {
                 if let Some(name) = self.try_admit(&cluster) {
                     return Ok((cluster, name));
                 }

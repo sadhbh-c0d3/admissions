@@ -1,5 +1,6 @@
-use admission::RingBStream;
+use admission::{RingB, RingBReadPos, RingBStream, RingBWritePos, SoftRingBStream};
 use std::collections::HashSet;
+use std::sync::Arc;
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -200,45 +201,140 @@ fn run_case(name: &str, producers: usize, consumers: usize) {
 #[test]
 fn spsc_spmc_mpsc_mpmc_full_speed() {
     run_case("SPSC", 1, 1);
-    run_case("SPMC", 1, 3);
-    run_case("MPSC", 3, 1);
-    run_case("MPMC", 2, 2);
+    run_case("SPMC", 1, 4);
+    run_case("MPSC", 4, 1);
+    run_case("MPMC", 4, 4);
 }
 
 #[test]
-fn creating_handles_waits_at_max_parallelism() {
-    use admission::MAX_PARALLELISM;
+fn polling_protocol_round_trip() {
+    let mut ring = RingB::<4>::new();
+    let ring_ptr = &mut ring as *mut RingB<4>;
+    let mut slots: [Option<i32>; 4] = [None; 4];
+
+    let mut writer = unsafe { RingBWritePos::<4>::new(ring_ptr) };
+    let mut reader = RingBReadPos::<4>::new(ring_ptr);
+
+    unsafe {
+        let w = writer.poll_begin_write() as usize;
+        assert!(writer.poll_write_ready());
+        slots[w] = Some(7);
+        assert!(writer.poll_commit_write());
+
+        let r = reader.poll_begin_read() as usize;
+        assert!(reader.poll_read_ready());
+        assert_eq!(slots[r], Some(7));
+        assert!(reader.poll_commit_read());
+
+        let _ = reader.poll_begin_read();
+        assert!(!reader.poll_read_ready());
+    }
+}
+
+#[test]
+fn polling_write_ready_waits_for_free_slot() {
+    let mut ring = RingB::<2>::new();
+    let ring_ptr = &mut ring as *mut RingB<2>;
+    let mut slots = [0_i32; 2];
+
+    let mut writer = unsafe { RingBWritePos::<2>::new(ring_ptr) };
+    let mut reader = RingBReadPos::<2>::new(ring_ptr);
+
+    unsafe {
+        for value in 0..2 {
+            let pos = writer.poll_begin_write() as usize;
+            assert!(writer.poll_write_ready());
+            slots[pos] = value;
+            assert!(writer.poll_commit_write());
+        }
+
+        // Full ring: the next reservation must wait for a reader.
+        let pos = writer.poll_begin_write() as usize;
+        assert!(!writer.poll_write_ready());
+
+        let read_pos = reader.poll_begin_read() as usize;
+        assert!(reader.poll_read_ready());
+        assert_eq!(slots[read_pos], 0);
+        assert!(reader.poll_commit_read());
+
+        assert!(writer.poll_write_ready());
+        slots[pos] = 2;
+        assert!(writer.poll_commit_write());
+    }
+}
+
+#[test]
+fn polling_commit_waits_for_earlier_writers() {
+    let mut ring = RingB::<4>::new();
+    let ring_ptr = &mut ring as *mut RingB<4>;
+
+    let mut writer_a = unsafe { RingBWritePos::<4>::new(ring_ptr) };
+    let mut writer_b = unsafe { RingBWritePos::<4>::new(ring_ptr) };
+
+    unsafe {
+        let _ = writer_a.poll_begin_write();
+        let _ = writer_b.poll_begin_write();
+        assert!(writer_a.poll_write_ready());
+        assert!(writer_b.poll_write_ready());
+
+        assert!(!writer_b.poll_commit_write());
+        assert!(writer_a.poll_commit_write());
+        assert!(writer_b.poll_commit_write());
+    }
+}
+
+#[test]
+fn soft_stream_try_operations_do_not_block() {
+    let stream = SoftRingBStream::<i32, 2>::new();
+
+    assert_eq!(stream.try_pop(), None);
+    assert!(stream.try_push(1));
+    assert!(stream.try_push(2));
+    assert!(!stream.try_push(3));
+    assert_eq!(stream.try_pop(), Some(1));
+    assert_eq!(stream.try_pop(), Some(2));
+    assert_eq!(stream.try_pop(), None);
+}
+
+#[test]
+fn soft_stream_pop_waits_for_push() {
     use std::sync::mpsc;
 
-    let stream = RingBStream::<i32, 16>::new();
-    let mut readers: Vec<_> = (0..MAX_PARALLELISM - 1).map(|_| stream.reader()).collect();
-    let _writer = stream.writer();
+    let stream = Arc::new(SoftRingBStream::<i32, 16>::new());
+    let (tx, rx) = mpsc::channel();
 
-    assert_eq!(stream.reader_count(), MAX_PARALLELISM - 1);
-    assert_eq!(stream.writer_count(), 1);
-
-    let (started_tx, started_rx) = mpsc::channel();
-    let (acquired_tx, acquired_rx) = mpsc::channel();
-
-    thread::scope(|scope| {
-        scope.spawn(|| {
-            started_tx.send(()).unwrap();
-            let _reader = stream.reader();
-            acquired_tx.send(()).unwrap();
-        });
-
-        started_rx.recv().unwrap();
-        assert!(
-            acquired_rx
-                .recv_timeout(Duration::from_millis(100))
-                .is_err(),
-            "a reader was created above MAX_PARALLELISM"
-        );
-
-        readers.pop();
-        assert!(
-            acquired_rx.recv_timeout(Duration::from_secs(2)).is_ok(),
-            "a waiting reader did not proceed after a handle was dropped"
-        );
+    let worker_stream = Arc::clone(&stream);
+    let worker = thread::spawn(move || {
+        tx.send(worker_stream.pop()).unwrap();
     });
+
+    thread::sleep(Duration::from_millis(10));
+    assert!(rx.try_recv().is_err(), "pop returned before a push");
+
+    stream.push(99);
+    assert_eq!(
+        rx.recv_timeout(Duration::from_secs(2)).unwrap(),
+        99,
+        "pop was not woken by the push"
+    );
+    worker.join().unwrap();
+}
+
+#[test]
+fn soft_stream_push_waits_for_pop() {
+    let stream = Arc::new(SoftRingBStream::<i32, 2>::new());
+    stream.push(0);
+    stream.push(1);
+
+    let worker_stream = Arc::clone(&stream);
+    let worker = thread::spawn(move || worker_stream.push(2));
+
+    thread::sleep(Duration::from_millis(10));
+    assert!(!worker.is_finished(), "push did not wait on a full ring");
+
+    assert_eq!(stream.pop(), 0);
+    worker.join().unwrap();
+
+    assert_eq!(stream.pop(), 1);
+    assert_eq!(stream.pop(), 2);
 }

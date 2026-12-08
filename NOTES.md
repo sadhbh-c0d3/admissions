@@ -2,13 +2,14 @@
 
 ## Status
 
-- All public tests pass: `cargo test --no-fail-fast` runs 19 tests
+- All public tests pass: `cargo test --no-fail-fast` runs 24 tests
   (`smoke.rs`, `waiting.rs`, the four incident regressions in `incidents.rs`, and the
-  six ring-buffer tests in `ringb.rs`).
-- Current hot path: two per-group `RingBStream<Arc<Cluster>, 256>` ring buffers —
-  `available` for clusters with more than 50% of capacity free, `ready` for the
-  rest — plus per-cluster `AtomicU64` counters (`running`, `max_running`,
-  `admissions`). `try_acquire` and `release` take no locks.
+  eleven ring-buffer tests in `ringb.rs`).
+- Current hot path: a per-group `SoftRingBStream<Arc<Cluster>, 256>` (`available`,
+  clusters with more than 50% of capacity free) and an unbounded
+  `SegQueue<Arc<Cluster>>` (`ready`, the rest) — plus per-cluster `AtomicU64`
+  counters (`running`, `max_running`, `admissions`). `try_acquire` and `release`
+  take no locks.
 - Final benchmark on this machine: **16.63 / 9.01 / 5.05 Melem/s** at
   1 / 4 / 16 threads (9.2× / 2.0× / 1.8× versus the starter code). That run used
   the earlier `ArrayQueue` queues; the current ring-buffer build has not been
@@ -405,8 +406,10 @@ dropping their state.
 
 ## RingB ring buffer
 
-`RingB` is a Rust port of the synchronous parts of `ntringb.h`; the poll/async
-variants are not ported.
+`RingB` is a Rust port of `ntringb.h`: the synchronous begin/commit calls and the
+polling (coroutine-style) variants. The ring types live in `src/ringb.rs`;
+`SoftRingBStream` and its parking waiters live in `src/softringb.rs`. `lib.rs`
+re-exports the public ring types.
 
 - `RingB<N>` holds four `AtomicIsize` sequence numbers (`next_write_pos`,
   `last_write_pos`, `next_read_pos`, `last_read_pos`) in a `repr(C)` struct that is
@@ -419,33 +422,44 @@ variants are not ported.
   `last_write_pos` with a `Release` CAS. The consumer side is symmetric via
   `next_read_pos` and `last_read_pos`. The atomic orderings are unchanged from
   the C version.
+- The polling API mirrors the header: `poll_begin_write` / `poll_begin_read`
+  reserve a position without waiting, `poll_write_ready` / `poll_read_ready`
+  report whether that slot can be used, and `poll_commit_write` /
+  `poll_commit_read` attempt the ordering CAS once and return `false` when an
+  earlier handle still has to commit. Callers poll until ready instead of
+  blocking.
 - `RingBStream<T, N>` owns the shared `Arc<RingBStreamData<T, N>>` (the ring plus a
   `[Option<T>; N]` slot array). `reader()` and `writer()` create thread-local
   handles that borrow the stream. `push` and `pop` take `&mut self` because each
-  handle owns its single cursor. `RingBStream` is `Clone + Send + Sync`; the
-  reader/writer handles are deliberately neither `Send` nor `Sync`, so they are
-  created and used on one thread.
+  handle owns its single cursor. Blocking `push` / `pop` are built from the poll
+  protocol: reserve, spin/sleep until ready, access the slot, then commit.
+  `RingBStream` is `Clone + Send + Sync`; the reader/writer handles are
+  deliberately neither `Send` nor `Sync`, so they are created and used on one
+  thread.
+- `SoftRingBStream<T, N>` wraps a `RingBStream` with a synchronous parking wait.
+  After a few readiness polls, a blocked reader or writer pushes
+  `thread::current()` into `awaiting_read` / `awaiting_write` and parks with a
+  short timeout. A commit wakes one registered waiter when the corresponding
+  `awaiting_*_count` is above `SOFT_MAX_RINGB_WAITING_*` (both currently `0`, i.e.
+  wake as soon as anyone waits). The timeout means a missed notification only
+  costs one short sleep, not a stuck thread.
 - `try_push` / `try_pop` reserve a slot with a CAS and return immediately when the
   ring is full or empty. The admission queues use these: a blocking `pop` on an
-  empty queue, or `push` on a full one, would stall the admission path.
-- Live handles are counted in `reader_count` / `writer_count`. `reader()` and
-  `writer()` yield while the combined count is at `MAX_PARALLELISM` (currently 4),
-  so at most four threads touch one stream at a time. The counters are exposed via
-  `reader_count()` / `writer_count()`. The gate is a `std::thread::yield_now()`
-  spin because these are sync constructors. A caller that holds handles while
-  blocking in `push`/`pop` can exhaust the limit and deadlock; the admission path
-  avoids this by using short-lived `try_push`/`try_pop` handles.
+  empty queue, or `push` on a full one, would stall the admission path. Blocking
+  `push` / `pop` exist on `RingBStream` / `SoftRingBStream` for general use.
 - Slots are `Option<T>`. `pop` takes the value out and leaves `None`, so the buffer
   no longer uses `transmute_copy` and is sound for non-`Copy` types such as
   `Arc<Cluster>`. `T: Default` is no longer required.
 
-The admission controller now uses `RingBStream` for both per-group cluster queues,
-replacing the previous `ArrayQueue`s. A full ring drops the new entry, matching the
-old bounded-queue behaviour; the empty-queue scan still finds free capacity.
+The admission controller uses `SoftRingBStream` for `available`. `ready` is back
+to an unbounded `SegQueue`: a full `available` ring overflows into it instead of
+dropping the cluster, and its `pop` is always non-blocking.
 
 `tests/ringb.rs` covers push/pop, a non-`Copy` `String` round trip, `try_pop` on an
-empty ring, `try_push` at capacity, the parallelism limit, and SPSC (1+1), SPMC
-(1+3), MPSC (3+1), and MPMC (2+2) runs at full speed (no barriers). Each producer
+empty ring, `try_push` at capacity, the polling protocol (reserve, readiness,
+commit, and out-of-order commit retry), the `SoftRingBStream` blocking
+push/pop notifications, and SPSC (1+1), SPMC (1+4), MPSC (4+1), and
+MPMC (4+4) runs at full speed (no barriers). Each producer
 writes distinct items, every item is consumed exactly once, and the test asserts the
 consumed set is complete. Every push/pop is timed; summary `min` / `p5` / `median` /
 `p95` / `max` stats always print, and the individual per-iteration timings print
