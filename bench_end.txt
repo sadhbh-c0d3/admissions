@@ -1,24 +1,27 @@
-acquire_release/1       time:   [51.720 ns 52.591 ns 54.316 ns]
-                        thrpt:  [18.411 Melem/s 19.015 Melem/s 19.335 Melem/s]
-Found 17 outliers among 100 measurements (17.00%)
-  4 (4.00%) high mild
-  13 (13.00%) high severe
-acquire_release/2       time:   [283.35 ns 289.13 ns 294.61 ns]
-                        thrpt:  [6.7886 Melem/s 6.9174 Melem/s 7.0583 Melem/s]
-Found 8 outliers among 100 measurements (8.00%)
-  8 (8.00%) high mild
-acquire_release/4       time:   [542.58 ns 549.42 ns 556.97 ns]
-                        thrpt:  [7.1817 Melem/s 7.2804 Melem/s 7.3721 Melem/s]
-Found 9 outliers among 100 measurements (9.00%)
-  5 (5.00%) high mild
-  4 (4.00%) high severe
-acquire_release/8       time:   [3.8711 µs 7.3400 µs 11.447 µs]
-                        thrpt:  [698.85 Kelem/s 1.0899 Melem/s 2.0666 Melem/s]
-Found 17 outliers among 100 measurements (17.00%)
-  1 (1.00%) high mild
-  16 (16.00%) high severe
-acquire_release/16      time:   [3.5591 µs 6.4569 µs 10.177 µs]
-                        thrpt:  [1.5722 Melem/s 2.4780 Melem/s 4.4956 Melem/s]
-Found 13 outliers among 100 measurements (13.00%)
+Gnuplot not found, using plotters backend
+acquire_release/1       time:   [50.352 ns 50.395 ns 50.445 ns]
+                        thrpt:  [19.824 Melem/s 19.843 Melem/s 19.860 Melem/s]
+Found 12 outliers among 100 measurements (12.00%)
   6 (6.00%) high mild
-  7 (7.00%) high severe
+  6 (6.00%) high severe
+acquire_release/2       time:   [335.17 ns 336.59 ns 337.82 ns]
+                        thrpt:  [5.9203 Melem/s 5.9420 Melem/s 5.9672 Melem/s]
+Found 9 outliers among 100 measurements (9.00%)
+  7 (7.00%) low mild
+  2 (2.00%) high mild
+acquire_release/4       time:   [463.27 ns 467.03 ns 471.66 ns]
+                        thrpt:  [8.4807 Melem/s 8.5647 Melem/s 8.6342 Melem/s]
+Found 13 outliers among 100 measurements (13.00%)
+  1 (1.00%) high mild
+  12 (12.00%) high severe
+acquire_release/8       time:   [3.0589 µs 5.8532 µs 9.0805 µs]
+                        thrpt:  [881.01 Kelem/s 1.3668 Melem/s 2.6154 Melem/s]
+Found 12 outliers among 100 measurements (12.00%)
+  1 (1.00%) high mild
+  11 (11.00%) high severe
+acquire_release/16      time:   [4.4046 µs 6.9250 µs 10.141 µs]
+                        thrpt:  [1.5777 Melem/s 2.3105 Melem/s 3.6326 Melem/s]
+Found 5 outliers among 100 measurements (5.00%)
+  1 (1.00%) high mild
+  4 (4.00%) high severe
+
